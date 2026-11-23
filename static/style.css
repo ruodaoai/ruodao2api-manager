@@ -970,7 +970,22 @@ td.num { font-variant-numeric: tabular-nums; }
   .credit-box { width: 160px; }
 }
 
+/* 账号导入 / 导出 */
+.io-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.io-card { display: flex; flex-direction: column; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-soft); }
+.io-card h4 { font-size: 13.5px; letter-spacing: -.01em; }
+.io-desc { min-height: 38px; font-size: 12px; line-height: 1.6; color: var(--muted); }
+.io-file { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 10px; border: 1px dashed var(--line-strong); border-radius: 10px; background: var(--panel); font-size: 12px; font-weight: 600; cursor: pointer; }
+.io-file:hover { border-color: var(--primary); color: var(--primary); }
+.io-names { max-height: 48px; overflow: auto; font-size: 11px; line-height: 1.5; color: var(--faint); word-break: break-all; }
+.io-check { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
+.io-check input { accent-color: var(--primary); }
+.io-tip, .io-result { font-size: 11px; line-height: 1.6; color: var(--faint); }
+.io-tip { padding-top: 10px; border-top: 1px dashed var(--line); }
+.io-result .note { margin: 0; }
+
 @media (max-width: 720px) {
+  .io-grid { grid-template-columns: 1fr; }
   .topbar-inner { padding: 0 14px; gap: 12px; height: auto; flex-wrap: wrap; }
   .brand { padding: 11px 0; }
   .brand-text span { display: none; }

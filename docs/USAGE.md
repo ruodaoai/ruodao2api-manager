@@ -27,9 +27,12 @@
 | 方式 | 适合谁 | 命令 |
 | --- | --- | --- |
 | 源码运行 | 想改代码 / 看实现 / 最快跑起来 | `python app.py` |
-| 打包成 EXE | 不想装 Python，想双击即用 | `python build.py`，然后双击 `dist-electron\Ruodao2API.exe` |
+| 便携版 EXE | 不想装 Python，想双击即用、不写注册表 | `python build.py portable`，双击 `dist-electron\Ruodao2API.exe` |
+| 安装包 | 长期使用，想要桌面图标、卸载入口 | `python build.py installer`，运行 `dist-electron\Ruodao2API-Setup-*.exe` |
 
 > 仓库不提交二进制，EXE 需要你在自己机器上用 `build.py` 产出。
+>
+> 便携版每次启动都会把整个应用解压到系统临时目录再运行（关掉就删），这是 electron-builder 便携版的机制。如果系统临时目录被清理、或者安全软件拦了里面的文件，可能出现「内置后端文件缺失」——程序会自动从内置副本重建，实在不行就换安装包版本，安装包是解压到固定目录的，不受临时清理影响。
 
 ### 1.2 数据放哪
 
@@ -112,6 +115,35 @@ pythonw app.py --headless
 3. **导入本地凭证**：本机装了 WorkBuddy 客户端时直接扫描导入。
 
 企业版账号可额外填 `Domain`、`Enterprise ID`。
+
+#### 整批导入 / 导出（与 workbuddy-manager 互通）
+
+账号页右上角点 **导入/导出账号**，可以把 [workbuddy-manager](https://github.com/ithtelab/workbuddy-manager) 导出的账号整批搬过来，也可以反向导出给它。
+
+<img src="screenshots/11-account-io.png" alt="导入导出账号" width="900" />
+
+| 项 | 说明 |
+| --- | --- |
+| 导入格式 | `.json`（单账号对象、数组、`{"accounts": [...]}`）或 `.zip`（workbuddy-manager 导出的 `accounts.zip`，不需要先解压） |
+| 字段别名 | `uid/user_id`、`accessToken/access_token`、`expiresAt/expires_at`、`expiresIn/expires_in`、`refreshToken/refresh_token`、`domain`、`realm`、`enterpriseId/enterprise_id`、`nickname/name`、`device_token`、`proxy` |
+| 同 UID 账号 | 默认跳过并计入「跳过」；勾选「允许覆盖同 UID 账号」后用新数据覆盖旧账号（账号 ID 不变） |
+| 导出格式 | 每个账号一个 `workbuddy-<uid>.json`，打进 `accounts.zip`；文件名与 workbuddy-manager 的授权文件一致 |
+| 分组筛选 | 导出下拉可选全部 / 国内版 / 国际版；按账号的 `realm` 字段匹配 |
+| 文件限制 | 单个 JSON ≤ 2 MB，ZIP 内最多 200 个 JSON；请求体总大小服从设置里的 `max_body_mb` |
+| 结果反馈 | 弹窗内显示「新增 / 覆盖 / 跳过 / 失败」四项统计，失败会列出文件名与原因 |
+
+导入只写本机 SQLite，不会改动 workbuddy-manager 的授权目录；两边同时跑同一个账号时，谁最后刷新 Token 谁生效，建议只在一边做签到与刷新。
+
+对应接口（仅本机管理口，需 `X-Ruodao-Admin: 1`）：
+
+```bash
+curl --noproxy '*' -F 'files=@accounts.zip' \
+  -H 'X-Ruodao-Admin: 1' \
+  'http://127.0.0.1:8388/api/accounts/import?channel=codebuddy&overwrite=1'
+
+curl --noproxy '*' -H 'X-Ruodao-Admin: 1' \
+  'http://127.0.0.1:8388/api/accounts/export?channel=codebuddy&realm=cn' -o accounts.zip
+```
 
 ### 3.3 ZCode
 
@@ -438,6 +470,7 @@ Remove-Item -Recurse "$env:APPDATA\Ruodao2API\data"
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
 | 启动即退出，无窗口 | 端口被占用 / 打包文件被安全软件拦截 | 看 `data\ruodao-error.log`；`--port 8390` 换端口；把程序目录加入杀软白名单 |
+| 弹窗「内置后端文件缺失」 | 便携版解压出的临时文件被清理/拦截，或重复双击导致解压目录被覆盖 | 完全退出程序后重新双击（会自动重建后端）；仍不行就用安装包版，或把程序加入 360/火绒信任区 |
 | `401 invalid api key` | 密钥错、已重置、已过期 | 密钥页重置后更新客户端 |
 | `403 管理接口仅允许本机访问` | 用别的主机名或 IP 访问面板 | 用 `127.0.0.1` 或 `localhost` 访问 |
 | `403 缺少管理请求头` | 直接调 `/api/*` 写接口没带 `X-Ruodao-Admin: 1` | 加头，或干脆用面板操作 |

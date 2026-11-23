@@ -5,6 +5,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import threading
 import time
 import traceback
@@ -12,7 +13,7 @@ import urllib.parse
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, util
+from . import __version__, account_io, util
 from .errors import UpstreamError
 from .protocols.responses import ResponseStore, ResponsesStreamTranslator
 from .protocols.translate import (
@@ -28,6 +29,46 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
                           "static")
 API_KEY_HEADERS = ("authorization", "x-api-key", "api-key")
 MAX_ATTEMPTS_PER_CHANNEL = 3
+
+
+def _multipart_parts(raw, content_type):
+    """Minimal multipart/form-data parser for account file uploads."""
+    match = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type or "", re.I)
+    if not match:
+        raise UpstreamError("缺少 multipart boundary", status=400)
+    boundary = (match.group(1) or match.group(2)).strip().encode("utf-8")
+    delimiter = b"--" + boundary
+    parts = []
+    for chunk in raw.split(delimiter):
+        if not chunk or chunk.startswith(b"--"):
+            continue
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        head, sep, body = chunk.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        headers = {}
+        for line in head.split(b"\r\n"):
+            key, _, value = line.partition(b":")
+            headers[key.decode("latin1").strip().lower()] = value.decode("latin1").strip()
+        disposition = headers.get("content-disposition", "")
+        name = re.search(r'name="([^"]*)"', disposition)
+        filename = re.search(r'filename="([^"]*)"', disposition)
+        parts.append({
+            "name": name.group(1) if name else "",
+            "filename": filename.group(1) if filename else "",
+            "data": body,
+        })
+    return parts
+
+
+def _decoded_filename(value):
+    try:
+        return value.encode("latin1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
 
 
 class GatewayHTTPServer(ThreadingHTTPServer):
@@ -115,8 +156,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if lowered.startswith(('"get /api/', '"get /static/', '"get /favicon',
                                '"options ')):
             return
+        level = "INFO"
         try:
-            self.runtime.log("INFO", "%s %s" % (self.client_address[0], line))
+            parts = line.split('"')
+            if len(parts) >= 3:
+                code = int(parts[2].strip().split(" ")[0])
+                if code >= 500:
+                    level = "ERROR"
+                elif code >= 400:
+                    level = "WARN"
+        except Exception:
+            pass
+        try:
+            self.runtime.log(level, "%s %s" % (self.client_address[0], line))
         except Exception:
             pass
 
@@ -167,6 +219,21 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         for key, value in (headers or {}).items():
             self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _binary(self, payload, content_type, filename):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, private")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Content-Disposition",
+                         'attachment; filename="%s"' % filename.replace('"', ""))
         self.end_headers()
         try:
             self.wfile.write(payload)
@@ -454,6 +521,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 except UpstreamError as exc:
                     if not str(getattr(last_error, "code", "") or "").startswith("guard_"):
                         last_error = exc
+                    self.runtime.log(
+                        "WARN", "没有可用账号 model=%s channel=%s：%s"
+                        % (raw_model, channel_name, exc.message[:600]))
                     break
                 lease = None
                 try:
@@ -486,6 +556,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self.runtime.accounts.mark_error(
                         account, exc,
                         cooldown=self.runtime.guard.cooldown_for(exc))
+                    cooldown = self.runtime.accounts.cooldown_remaining(
+                        account["id"])
+                    self.runtime.log(
+                        "ERROR" if exc.status >= 500 else "WARN",
+                        "上游调用失败 model=%s channel=%s account=%s status=%s%s"
+                        " cooldown=%ss：%s"
+                        % (raw_model, channel_name, account.get("name"),
+                           exc.status, (" code=" + exc.code) if exc.code else "",
+                           cooldown, (exc.message or "")[:600]))
                     if exc.status in (401, 403):
                         continue
                     if exc.retryable and attempt + 1 < MAX_ATTEMPTS_PER_CHANNEL:
@@ -742,6 +821,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             status = int(getattr(error, "status", 502) or 502)
             self.runtime.accounts.mark_error(result["account"],
                                              UpstreamError(message, status=status))
+            self.runtime.log(
+                "ERROR" if status >= 500 else "WARN",
+                "响应中断 model=%s account=%s status=%s：%s"
+                % (model, (result.get("account") or {}).get("name"), status,
+                   message[:600]))
             self._record(result, model, usage, status, latency, message)
             if protocol == "openai":
                 self._sse_data({"error": {"message": message,
@@ -832,6 +916,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 result = self.runtime.refresh_models()
                 self._json(200, {"ok": True, "refresh": result})
                 return
+            if path == "/api/accounts/export" and method == "GET":
+                self._admin_export_accounts()
+                return
+            if path == "/api/accounts/import" and method == "POST":
+                self._admin_import_accounts()
+                return
             if path == "/api/accounts" and method == "GET":
                 channel = (util.query_string(self).get("channel") or [""])[0]
                 accounts = self.runtime.accounts.public_list(channel or None)
@@ -866,6 +956,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/scan/") and method == "GET":
                 self._admin_scan(path[len("/api/scan/"):])
+                return
+            if path == "/api/import/pool" and method == "POST":
+                self._admin_import_pool()
                 return
             if path.startswith("/api/import/") and method == "POST":
                 self._admin_import_local(path[len("/api/import/"):])
@@ -1154,6 +1247,67 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if not channel or not hasattr(channel, "public_scan"):
             raise UpstreamError("该渠道不支持本地扫描", status=400)
         self._json(200, {"items": channel.public_scan()})
+
+    def _admin_export_accounts(self):
+        query = util.query_string(self)
+        channel = (query.get("channel") or [""])[0]
+        realm = (query.get("realm") or [""])[0]
+        accounts = self.runtime.accounts.list(channel or None)
+        payload, count = account_io.export_zip(accounts, channel, realm)
+        self.runtime.accounts.log(
+            "INFO", "导出 %d 个账号（channel=%s, realm=%s）" % (count, channel, realm or "全部"))
+        self._binary(payload, "application/zip", "accounts.zip")
+
+    def _admin_import_accounts(self):
+        query = util.query_string(self)
+        channel = (query.get("channel") or ["codebuddy"])[0] or "codebuddy"
+        overwrite = str((query.get("overwrite") or [""])[0]).lower() in (
+            "1", "true", "yes", "on")
+        content_type = self.headers.get("Content-Type") or ""
+        try:
+            if content_type.lower().startswith("multipart/form-data"):
+                parts = _multipart_parts(self._read_body(), content_type)
+                files = []
+                for part in parts:
+                    name = _decoded_filename(part["filename"]) if part["filename"] else ""
+                    if not name and not part["name"].startswith("file"):
+                        continue
+                    files.append({"name": name or part["name"], "data": part["data"]})
+            else:
+                body = self._read_json()
+                files = []
+                for item in body.get("files") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    files.append({
+                        "name": str(item.get("name") or "account.json"),
+                        "data": json.dumps(item.get("data") or item, ensure_ascii=False).encode("utf-8"),
+                    })
+                overwrite = overwrite or bool(body.get("overwrite"))
+            if not files:
+                raise UpstreamError("没有选择要导入的文件", status=400)
+            result = account_io.import_accounts(
+                self.runtime.accounts, files, channel, overwrite)
+        except UpstreamError:
+            raise
+        except Exception as exc:
+            raise UpstreamError("导入失败：%s" % exc, status=400)
+        self.runtime.accounts.log(
+            "INFO", "导入账号：新增 %d / 覆盖 %d / 拒绝 %d / 失败 %d" % (
+                len(result["added"]), len(result["overwritten"]),
+                len(result["rejected"]), len(result["failed"])))
+        self._json(200, result)
+
+    def _admin_import_pool(self):
+        body = self._read_json()
+        channel = self.runtime.channels.get("codebuddy")
+        if not channel or not hasattr(channel, "import_pool"):
+            raise UpstreamError("当前版本不支持号码目录导入", status=400)
+        try:
+            result = channel.import_pool(body.get("path") or "")
+        except ValueError as exc:
+            raise UpstreamError(str(exc), status=400)
+        self._json(200, result)
 
     def _admin_import_local(self, channel_name):
         channel_name = channel_name.strip("/")

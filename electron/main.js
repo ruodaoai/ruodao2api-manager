@@ -145,6 +145,59 @@ function portFree(port) {
   });
 }
 
+const BACKEND_EXE_NAME = "Ruodao2API-backend.exe";
+const BACKEND_MIN_SIZE = 1024 * 1024;
+
+function usableBackend(target) {
+  try {
+    return fs.statSync(target).size >= BACKEND_MIN_SIZE;
+  } catch (err) {
+    return false;
+  }
+}
+
+function backendCandidates() {
+  const list = [];
+  if (!IS_DEV) {
+    list.push(path.join(process.resourcesPath, "backend", BACKEND_EXE_NAME));
+    list.push(path.join(path.dirname(app.getPath("exe")), "backend", BACKEND_EXE_NAME));
+  }
+  list.push(path.join(app.getPath("userData"), "backend", BACKEND_EXE_NAME));
+  return list;
+}
+
+// 便携版会把整个应用解压到临时目录，安全软件、系统清理或重复启动都可能
+// 让里面的后端 exe 消失。app.asar 内带了一份压缩副本，缺文件时释放到
+// 用户数据目录，保证界面仍能正常启动。
+function restoreBackendPayload() {
+  const archive = path.join(
+    app.getAppPath(), "backend-payload", BACKEND_EXE_NAME + ".gz");
+  if (!fs.existsSync(archive)) {
+    return "";
+  }
+  const target = path.join(app.getPath("userData"), "backend", BACKEND_EXE_NAME);
+  try {
+    ensureDir(path.dirname(target));
+    const raw = require("zlib").gunzipSync(fs.readFileSync(archive));
+    fs.writeFileSync(target, raw);
+    log("backend payload restored: " + target + " (" + raw.length + " bytes)");
+    return usableBackend(target) ? target : "";
+  } catch (err) {
+    log("backend payload restore failed: " + (err && err.message ? err.message : err));
+    return "";
+  }
+}
+
+function resolveBackendExe() {
+  for (const candidate of backendCandidates()) {
+    if (usableBackend(candidate)) {
+      return candidate;
+    }
+  }
+  return restoreBackendPayload() ||
+    path.join(process.resourcesPath, "backend", BACKEND_EXE_NAME);
+}
+
 function backendCommand(port) {
   const env = Object.assign({}, process.env, {
     PYTHONIOENCODING: "utf-8",
@@ -153,7 +206,7 @@ function backendCommand(port) {
   });
   if (!IS_DEV) {
     return {
-      command: path.join(process.resourcesPath, "backend", "Ruodao2API-backend.exe"),
+      command: resolveBackendExe(),
       args: ["--headless", "--port", String(port)],
       cwd: path.dirname(app.getPath("exe")),
       env: env,
@@ -214,8 +267,11 @@ function spawnBackendProcess(spec) {
 
 async function startBackend(port) {
   const spec = backendCommand(port);
-  if (!IS_DEV && !fs.existsSync(spec.command)) {
-    throw new Error("内置后端文件不存在（可能被杀毒软件清理）：" + spec.command);
+  if (!IS_DEV && !usableBackend(spec.command)) {
+    throw new Error(
+      "内置后端文件缺失：\n" + spec.command +
+      "\n\n请完全退出本程序后再重新双击启动，程序会自动重建后端文件。" +
+      "若反复出现，请把程序所在目录加入 360/火绒等安全软件的信任区，或改用安装版（Ruodao2API-Setup）。");
   }
   ensureDir(dataDir());
   ensureDir(path.dirname(backendLogPath));

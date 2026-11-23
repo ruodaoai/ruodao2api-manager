@@ -184,8 +184,12 @@
     var headers = Object.assign({}, options.headers || {});
     var opts = { method: method, headers: headers };
     if (options.body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(options.body);
+      if (typeof FormData !== 'undefined' && options.body instanceof FormData) {
+        opts.body = options.body;
+      } else {
+        headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(options.body);
+      }
     }
     if (method !== 'GET') { headers['X-Ruodao-Admin'] = '1'; }
     return fetch(path, opts).then(function (res) {
@@ -194,7 +198,7 @@
         if (text) {
           try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
         }
-        if (!res.ok || data.ok === false) {
+        if (!res.ok || (data.ok === false && !options.ignoreOkFlag)) {
           throw new Error(errorMessage(data, res.status));
         }
         return data;
@@ -604,7 +608,10 @@
       '<div class="section-head" style="margin-top:0"><div><h2>账号池</h2>' +
       '<div class="sub">轮询与失败切换已自动处理；Token 仅保存在本机数据库</div></div></div>' +
       '<div class="toolbar"><div class="filters">' + filters + '</div>' +
-      '<button class="btn primary" type="button" data-action="open-add">添加账号</button></div>' +
+      '<div style="display:flex;gap:8px;align-items:center">' +
+      '<button class="btn" type="button" data-action="open-account-io">导入/导出账号</button>' +
+      '<button class="btn" type="button" data-action="open-pool-import">一键导入号码目录</button>' +
+      '<button class="btn primary" type="button" data-action="open-add">添加账号</button></div></div>' +
       (rows ? '<div class="account-list">' + rows + '</div>'
         : '<div class="card"><div class="empty"><strong>还没有账号</strong>' +
           '添加 Qoder、WorkBuddy 或 ZCode 账号，即可开始聚合。' +
@@ -2025,6 +2032,176 @@
       esc(importLabel) + '</button>';
   }
 
+  function openAccountIO() {
+    var modal = openModal({
+      title: '导入/导出账号',
+      subtitle: '兼容 workbuddy-manager 导出的账号 JSON；账号凭据只留在本机',
+      body: '<div class="io-grid">' +
+        '<section class="io-card">' +
+        '<h4>导入账号</h4>' +
+        '<p class="io-desc">支持批量 JSON 文件，也可直接选导出的 ZIP 包；同 UID 默认拒绝覆盖。</p>' +
+        '<label class="io-file" for="ioAccountFiles">' +
+        '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">' +
+        '<path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"></path><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"></path></svg>' +
+        '<span>选择 JSON / ZIP 文件</span></label>' +
+        '<input id="ioAccountFiles" type="file" multiple accept=".json,.zip,application/json,application/zip" hidden>' +
+        '<div id="ioFileNames" class="io-names">尚未选择文件</div>' +
+        '<label class="io-check"><input id="ioOverwrite" type="checkbox"> 允许覆盖同 UID 账号</label>' +
+        '<button class="btn primary block" type="button" data-action="import-account-files">导入账号</button>' +
+        '<div id="ioImportResult" class="io-result"></div>' +
+        '</section>' +
+        '<section class="io-card">' +
+        '<h4>导出账号</h4>' +
+        '<p class="io-desc">每个账号导出为一个 JSON 文件并打包为 ZIP，可直接导入 workbuddy-manager。</p>' +
+        '<div class="field" style="margin-bottom:12px"><label for="ioExportRealm">分组</label>' +
+        '<select id="ioExportRealm" class="input">' +
+        '<option value="">全部账号</option><option value="cn">国内版</option>' +
+        '<option value="global">国际版</option><option value="intl">国际版（旧标识）</option>' +
+        '</select></div>' +
+        '<button class="btn block" type="button" data-action="export-account-files">导出账号</button>' +
+        '<div class="io-tip">导出内容含访问令牌，请像保管密码一样保管 ZIP。</div>' +
+        '</section></div>' +
+        '<div class="modal-foot" style="margin:20px -22px -22px">' +
+        '<button class="btn" type="button" data-close>取消</button></div>'
+    });
+    var input = $('#ioAccountFiles');
+    input.addEventListener('change', function () {
+      var files = Array.prototype.slice.call(input.files || []);
+      var names = $('#ioFileNames');
+      if (!files.length) { names.textContent = '尚未选择文件'; return; }
+      names.textContent = files.length + ' 个文件：' + files.map(function (f) { return f.name; }).join('、');
+    });
+  }
+
+  function importAccountFiles(btn) {
+    var input = $('#ioAccountFiles');
+    var files = Array.prototype.slice.call((input && input.files) || []);
+    if (!files.length) { toast('请先选择 JSON 或 ZIP 文件', 'err'); return; }
+    var overwrite = $('#ioOverwrite') && $('#ioOverwrite').checked;
+    var form = new FormData();
+    files.forEach(function (file) { form.append('files', file, file.name); });
+    btn.disabled = true;
+    btn.textContent = '正在导入…';
+    var out = $('#ioImportResult');
+    out.innerHTML = '';
+    api('/api/accounts/import?channel=codebuddy&overwrite=' + (overwrite ? '1' : '0'),
+      { method: 'POST', body: form, ignoreOkFlag: true })
+      .then(function (res) {
+        var added = (res.added || []).length;
+        var updated = (res.overwritten || []).length;
+        var rejected = (res.rejected || []).length;
+        var failed = (res.failed || []).length;
+        out.innerHTML = '<div class="note ' + (failed || rejected ? '' : 'info') + '">' +
+          '新增 ' + added + ' / 覆盖 ' + updated + ' / 跳过 ' + rejected + ' / 失败 ' + failed + '。' +
+          ((res.rejected || []).concat(res.failed || []).slice(0, 3).map(function (x) {
+            return '<br>' + esc(x.file || '') + '：' + esc(x.message || '');
+          }).join('')) + '</div>';
+        toast('已导入 ' + (added + updated) + ' 个账号', failed ? 'err' : 'ok');
+        btn.disabled = false;
+        btn.textContent = '导入账号';
+        if (added + updated) {
+          closeModal(true);
+          loadAccounts().then(renderAccounts).catch(function () {});
+        }
+      })
+      .catch(function (e) {
+        out.innerHTML = '<div class="note error">' + esc(e.message) + '</div>';
+        toast(e.message, 'err');
+        btn.disabled = false;
+        btn.textContent = '导入账号';
+      });
+  }
+
+  function exportAccountFiles(btn) {
+    var select = $('#ioExportRealm');
+    var realm = select ? select.value : '';
+    btn.disabled = true;
+    btn.textContent = '正在导出…';
+    fetch('/api/accounts/export?channel=codebuddy&realm=' + encodeURIComponent(realm),
+      { headers: { 'X-Ruodao-Admin': '1' }, cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) {
+          return res.text().then(function (text) { throw new Error(text || '导出失败'); });
+        }
+        return res.blob();
+      })
+      .then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = 'accounts.zip';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+        toast('账号 ZIP 已开始下载', 'ok');
+        btn.disabled = false;
+        btn.textContent = '导出账号';
+      })
+      .catch(function (e) {
+        toast(e.message, 'err');
+        btn.disabled = false;
+        btn.textContent = '导出账号';
+      });
+  }
+
+  function openPoolImport() {
+    var last = '';
+    try { last = localStorage.getItem('ruodao.poolPath') || ''; } catch (e) { last = ''; }
+    openModal({
+      title: '一键导入号码目录',
+      subtitle: '支持 pool.json 文件，或包含多个号码子目录的父目录',
+      body: '<div class="field"><label>目录 / 文件路径</label>' +
+        '<input class="input" id="poolPath" placeholder="例如 D:\\888\\w\\1\\1" value="' + esc(last) + '">' +
+        '<div class="hint">会自动递归查找 pool.json / token.json，识别 WorkBuddy 凭证并按 uid 去重；' +
+        '凭证只写入本机数据库。</div></div><div id="poolResult"></div>',
+      footer: '<button class="btn" type="button" data-close>关闭</button>' +
+        '<button class="btn primary" type="button" data-action="import-pool">开始导入</button>'
+    });
+    var input = $('#poolPath');
+    if (input) { input.focus(); }
+  }
+
+  function importPool(btn) {
+    var input = $('#poolPath');
+    var path = input ? input.value.trim() : '';
+    if (!path) { toast('请填写路径', 'err'); return; }
+    try { localStorage.setItem('ruodao.poolPath', path); } catch (e) { /* ignore */ }
+    var out = $('#poolResult');
+    btn.disabled = true;
+    btn.textContent = '正在导入…';
+    if (out) { out.innerHTML = '<div class="note info" style="margin-top:12px">正在读取并导入，请稍候…</div>'; }
+    api('/api/import/pool', { method: 'POST', body: { path: path } }).then(function (res) {
+      var imported = res.imported || [];
+      var errors = res.errors || [];
+      var html = '<div class="note ' + (imported.length ? 'info' : 'error') + '" style="margin-top:12px">' +
+        '扫描 ' + (res.scanned || 0) + ' 个文件，导入 ' + imported.length + ' 个账号' +
+        (errors.length ? '，' + errors.length + ' 个未导入' : '') + '。</div>';
+      if (imported.length) {
+        html += '<div class="hint">' + imported.slice(0, 8).map(function (a) {
+          return esc(a.name || a.uid || '');
+        }).join('、') + (imported.length > 8 ? ' 等' : '') + '</div>';
+      }
+      if (errors.length) {
+        html += '<div class="hint" style="margin-top:8px;color:#9c2c2c">' +
+          errors.slice(0, 5).map(esc).join('<br>') + '</div>';
+      }
+      if (out) { out.innerHTML = html; }
+      if (imported.length) {
+        toast('已导入 ' + imported.length + ' 个账号', 'ok');
+        loadAccounts().then(renderAccounts).catch(function () { /* ignore */ });
+      } else {
+        toast(errors[0] || '没有可导入的账号', 'err');
+      }
+    }).catch(function (e) {
+      if (out) { out.innerHTML = '<div class="note error" style="margin-top:12px">' + esc(e.message) + '</div>'; }
+      toast(e.message, 'err');
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = '开始导入';
+    });
+  }
+
   function importLocal(btn) {
     var channel = state.add.channel;
     btn.disabled = true;
@@ -2325,6 +2502,16 @@
       submitManual(action);
     } else if (type === 'scan-local') {
       scanLocal(action);
+    } else if (type === 'open-account-io') {
+      openAccountIO();
+    } else if (type === 'import-account-files') {
+      importAccountFiles(action);
+    } else if (type === 'export-account-files') {
+      exportAccountFiles(action);
+    } else if (type === 'open-pool-import') {
+      openPoolImport();
+    } else if (type === 'import-pool') {
+      importPool(action);
     } else if (type === 'import-local') {
       importLocal(action);
     } else if (type === 'copy-api-key') {

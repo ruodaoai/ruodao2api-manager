@@ -21,6 +21,7 @@ node_modules/
 npm-debug.log*
 yarn-error.log*
 dist-electron/
+electron/backend-payload/
 
 # 本地截图与临时文件（docs/screenshots 才是要提交的）
 .screenshots/

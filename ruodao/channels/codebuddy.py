@@ -1,5 +1,6 @@
 """WorkBuddy / CodeBuddy channel: QR login, token refresh, chat, credits, check-in."""
 
+import base64
 import hashlib
 import json
 import os
@@ -1100,6 +1101,116 @@ class CodeBuddyChannel(BaseChannel):
         return {"imported": [self.app.accounts.public(a) for a in imported],
                 "errors": errors}
 
+    # -- pool.json (external collector directory) import -------------------
+    _POOL_FILES = ("pool.json", "token.json")
+
+    @staticmethod
+    def _pool_root(path):
+        raw = str(path or "").strip().strip('"').strip("'")
+        if not raw:
+            raise ValueError("请填写 pool.json 路径或号码目录")
+        return os.path.abspath(os.path.expanduser(raw))
+
+    @classmethod
+    def _pool_files(cls, path, limit=500):
+        root = cls._pool_root(path)
+        if os.path.isfile(root):
+            return [root]
+        if not os.path.isdir(root):
+            raise ValueError("路径不存在：%s" % root)
+        files = []
+        for current, dirs, names in os.walk(root):
+            dirs[:] = sorted(dirs)
+            lowered = {name.lower(): name for name in names}
+            for candidate in cls._POOL_FILES:
+                if candidate in lowered:
+                    files.append(os.path.join(current, lowered[candidate]))
+                    break
+            if len(files) >= limit:
+                break
+        return files
+
+    @staticmethod
+    def _pool_record(obj):
+        if not isinstance(obj, dict):
+            return None
+        auth = obj.get("auth_raw") if isinstance(obj.get("auth_raw"), dict) else {}
+        profile = obj.get("profile_raw") if isinstance(obj.get("profile_raw"), dict) else {}
+        access = str(obj.get("access_token") or auth.get("accessToken") or "").strip()
+        if not access:
+            return None
+        id_token = str(obj.get("id_token") or "").strip()
+        domain = str(obj.get("domain") or auth.get("domain") or "").strip()
+        marker = (domain + " " + str(obj.get("id") or "")).lower()
+        bare = bool(id_token or obj.get("session_state") or obj.get("token_type"))
+        if ("workbuddy" not in marker and "codebuddy" not in marker
+                and not auth and not profile and not bare):
+            return None
+        uid = str(obj.get("uid") or profile.get("uid") or obj.get("id") or "").strip()
+        if not uid and id_token:
+            try:
+                payload = id_token.split(".")[1]
+                payload += "=" * (-len(payload) % 4)
+                decoded = json.loads(base64.urlsafe_b64decode(payload))
+                uid = str((decoded or {}).get("sub") or "").strip()
+            except Exception:
+                uid = ""
+        expires_at = int(float(obj.get("expires_at") or 0))
+        if not expires_at and obj.get("expires_in"):
+            minted = float(obj.get("_minted_at") or time.time())
+            expires_at = int(minted + float(obj["expires_in"]))
+        realm = "global" if domain.lower().endswith("workbuddy.ai") else "cn"
+        return {
+            "access_token": access,
+            "refresh_token": str(obj.get("refresh_token")
+                                 or auth.get("refreshToken") or "").strip(),
+            "expires_at": expires_at,
+            "uid": uid,
+            "nickname": str(obj.get("nickname")
+                            or profile.get("nickname") or "").strip(),
+            "domain": domain,
+            "realm": realm,
+        }
+
+    def import_pool(self, path):
+        files = self._pool_files(path)
+        if not files:
+            raise ValueError("没有找到 pool.json / token.json：%s" % path)
+        imported, errors, seen = [], [], set()
+        for file_path in files:
+            try:
+                with open(file_path, "r", encoding="utf-8-sig") as fh:
+                    raw = json.load(fh)
+            except Exception as exc:
+                errors.append("%s: 读取失败 %s" % (os.path.basename(file_path), exc))
+                continue
+            record = self._pool_record(raw)
+            if not record:
+                errors.append("%s: 不是可识别的 WorkBuddy 凭证"
+                              % os.path.basename(file_path))
+                continue
+            key = record["uid"] or record["access_token"][:24]
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                account = self.import_token(
+                    record["access_token"],
+                    refresh_token=record["refresh_token"],
+                    realm=record["realm"],
+                    uid=record["uid"],
+                    nickname=record["nickname"],
+                    expires_at=record["expires_at"],
+                    domain=record["domain"],
+                    source="pool")
+                imported.append(account)
+            except Exception as exc:
+                errors.append("%s: 导入失败 %s" % (os.path.basename(file_path), exc))
+        return {"imported": [self.app.accounts.public(a) for a in imported],
+                "errors": errors,
+                "scanned": len(files),
+                "path": self._pool_root(path)}
+
     def validate_account(self, account):
         try:
             result = self.fetch_account_usage(account)
@@ -1115,6 +1226,8 @@ class CodeBuddyChannel(BaseChannel):
         return {
             "realm_label": REALMS[realm]["name"],
             "checkin_supported": _realm(realm)["checkin"],
-            "source_label": "本地客户端" if str(data.get("source") or "").startswith("local")
-                            else ("扫码登录" if data.get("source") == "oauth" else "手动导入"),
+            "source_label": ("本地客户端" if str(data.get("source") or "").startswith("local")
+                             else "号码目录" if data.get("source") == "pool"
+                             else "扫码登录" if data.get("source") == "oauth"
+                             else "手动导入"),
         }

@@ -72,6 +72,10 @@ Ruodao2API 把这些收进一个**跑在本机的小网关**：
 </tr>
 </table>
 
+**WorkBuddy 账号导入/导出：与 workbuddy-manager 导出的 JSON / ZIP 互通**
+
+<img src="docs/screenshots/11-account-io.png" alt="导入导出账号" />
+
 **设置：接入信息、自动化任务、运行参数**
 
 <img src="docs/screenshots/08-settings.png" alt="设置" />
@@ -88,6 +92,12 @@ Ruodao2API 把这些收进一个**跑在本机的小网关**：
 | **WorkBuddy**（CodeBuddy） | 扫码登录 / Access Token / 导入本地客户端 | ✅ | ✅ | 国内版与国际版 |
 | **ZCode** | OAuth / API Key / JWT | ✅ | ✅ | Z.AI coding-plan 额度 |
 | **GPT / OpenAI 兼容** | Base URL + API Key（+ 自定义模型表、模型映射、额外请求头） | — | — | 第三方中转、自建 vLLM / Ollama 网关都能接 |
+
+WorkBuddy 账号可以在**账号池 → 导入/导出账号**里整批迁移：
+
+- **导入**：支持 workbuddy-manager 导出的账号 JSON（单账号对象、数组、`{"accounts": [...]}` 都认），也支持直接导入它导出的 `accounts.zip`；同 UID 默认跳过，勾选「允许覆盖同 UID 账号」才更新已有账号；
+- **导出**：按国内版/国际版筛选，每个账号一个 `workbuddy-<uid>.json`，打包成 `accounts.zip`，可以直接拿到 workbuddy-manager 里导入；
+- **字段兼容**：`uid/user_id`、`accessToken/access_token`、`expiresAt/expires_in`、`refreshToken`、`domain`、`realm`、`enterpriseId`、`nickname`、`device_token`、`proxy` 都会识别。导出内容含访问令牌，ZIP 请当密码保管。
 
 ### 协议与路由
 
@@ -346,6 +356,13 @@ ruodao2api-manager/
 ---
 
 ## ❓ 常见问题
+
+<details>
+<summary><b>便携版弹窗「内置后端文件缺失」怎么办？</b></summary>
+
+便携版每次启动会把应用解压到系统临时目录再运行，临时目录被清理、安全软件拦截，或者同时双击了两次，都可能让里面的后端 exe 消失。程序内置了一份后端副本，**完全退出后重新双击** 就会自动重建到 `%APPDATA%\Ruodao2API\backend\`；如果反复出现，改用安装包版（解压到固定目录），并把程序目录加入 360/火绒信任区。
+
+</details>
 
 <details>
 <summary><b>端口 8388 被占用怎么办？</b></summary>
