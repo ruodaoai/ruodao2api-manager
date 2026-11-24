@@ -63,7 +63,7 @@ Ruodao2API 把这些收进一个**跑在本机的小网关**：
 <td><img src="docs/screenshots/04-keys.png" alt="API 密钥" /><br /><sub><b>密钥管理</b>：分客户端签发、可绑定渠道、可设有效期</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/05-usage.png" alt="用量统计" /><br /><sub><b>用量统计</b>：请求明细精确到单次调用</sub></td>
+<td><img src="docs/screenshots/05-usage.png" alt="请求日志" /><br /><sub><b>请求日志</b>：单次调用的客户端、IP、首字/耗时、缓存 Token 全记录，可筛选分页</sub></td>
 <td><img src="docs/screenshots/06-guard.png" alt="防护策略" /><br /><sub><b>防护策略</b>：限速、排队、并发、冷却全部可调</sub></td>
 </tr>
 <tr>
