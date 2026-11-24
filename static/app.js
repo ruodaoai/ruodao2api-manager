@@ -485,6 +485,7 @@
 
   function creditView(acc) {
     var c = acc.credits || {};
+    var floor = Number(acc.credit_floor || 0);
     if (c.unlimited) {
       return { text: '不限量', pct: 100, cls: '', sub: acc.plan || '企业额度' };
     }
@@ -494,12 +495,12 @@
       var pct = Math.max(0, Math.min(100, Math.round(remain / size * 100)));
       var cls = pct <= 15 ? 'low' : (pct <= 35 ? 'warn' : '');
       var unit = c.unit ? ' ' + c.unit : '';
-      return {
-        text: num(remain) + ' / ' + num(size),
-        pct: pct,
-        cls: cls,
-        sub: (acc.credits_updated_iso || c.updated_iso || '') + (unit ? unit : '')
-      };
+      var sub = (acc.credits_updated_iso || c.updated_iso || '') + (unit ? unit : '');
+      if (acc.credit_reserve && floor > 0) {
+        sub = '已到保底 ' + num(floor) + ' 分，暂停接单 · ' + sub;
+        cls = 'low';
+      }
+      return { text: num(remain) + ' / ' + num(size), pct: pct, cls: cls, sub: sub };
     }
     if (isFinite(remain)) {
       return { text: '剩余 ' + num(remain), pct: null, cls: '',
@@ -515,7 +516,7 @@
   function statusPill(acc) {
     var cls = 'pill';
     if (acc.status === 'ready') { cls += ' green'; }
-    else if (acc.status === 'cooling' || acc.status === 'warn') { cls += ' amber'; }
+    else if (acc.status === 'cooling' || acc.status === 'warn' || acc.status === 'reserve') { cls += ' amber'; }
     else if (acc.status === 'expired' || acc.status === 'restricted') { cls += ' red'; }
     return '<span class="' + cls + '">' + esc(acc.status_label || acc.status) + '</span>';
   }
@@ -602,6 +603,10 @@
     field('签到结果', acc.last_checkin_message, true);
     field('限制原因', acc.restricted_reason, true);
     field('余额更新', acc.credits_updated_iso || '');
+    field('保底积分', Number(acc.credit_floor) > 0
+      ? (acc.credit_reserve ? '已到保底，暂停接单' : '保留 ' + num(acc.credit_floor) + ' 分')
+      : '未开启');
+    field('最后使用', acc.last_used_at ? fmtTime(acc.last_used_at) : '');
     if (data.source) { field('凭证来源', data.source); }
     if (data.base_url) { field('上游地址', data.base_url, true); }
     var credits = acc.credits || {};
@@ -640,9 +645,14 @@
       return state.accountFilter === 'all' || a.channel === state.accountFilter;
     });
     var rows = list.map(accountRow).join('');
+    var floor = 0;
+    state.accounts.forEach(function (a) { floor = Math.max(floor, Number(a.credit_floor || 0)); });
+    var reserve = state.accounts.filter(function (a) { return a.credit_reserve; }).length;
     view.innerHTML =
       '<div class="section-head" style="margin-top:0"><div><h2>账号池</h2>' +
-      '<div class="sub">轮询与失败切换已自动处理；Token 仅保存在本机数据库</div></div></div>' +
+      '<div class="sub">' + (floor > 0
+        ? '均衡轮换已开启，每个号保留 ' + floor + ' 分不消耗' + (reserve ? '（' + reserve + ' 个已到保底）' : '')
+        : '轮询与失败切换已自动处理') + '；Token 仅保存在本机数据库</div></div></div>' +
       '<div class="toolbar"><div class="filters">' + filters + '</div>' +
       '<div style="display:flex;gap:8px;align-items:center">' +
       '<button class="btn" type="button" data-action="open-account-io">导入/导出账号</button>' +
@@ -1280,6 +1290,17 @@
         '<span class="faint">' + esc(unit) + '</span></div></div>';
     }
 
+    function selectRow(id, label, desc, value, options) {
+      var opts = options.map(function (item) {
+        return '<option value="' + esc(item[0]) + '"' +
+          (item[0] === value ? ' selected' : '') + '>' + esc(item[1]) + '</option>';
+      }).join('');
+      return '<div class="setting-row"><div><div class="label">' + esc(label) + '</div>' +
+        '<div class="desc">' + esc(desc) + '</div></div><div class="control">' +
+        '<select class="input" id="' + id + '" style="min-width:190px">' + opts + '</select>' +
+        '</div></div>';
+    }
+
     view.innerHTML =
       '<div class="section-head" style="margin-top:0"><div><h2>防护策略</h2>' +
       '<div class="sub">本机主动限速与排队，降低触发上游风控的概率；不会伪造请求行为</div></div>' +
@@ -1319,6 +1340,16 @@
         '防护参数即时生效，无需重启。若本地 agent 并发较高，可适度调大并发与限速；' +
         '频繁触发 429 时建议保留较长冷却并保持稳定出口 IP。</div></div>' +
         '</div>' +
+        '<div class="card" style="grid-column:1/-1"><div class="panel-head"><h3>轮换与保底</h3>' +
+        '<span class="pill ' + (s.credit_floor > 0 ? 'green' : 'plain') + '">' +
+        (s.credit_floor > 0 ? '保底已开启' : '保底已关闭') + '</span></div>' +
+        inputRow('guardCreditFloor', '每号保留积分', '剩余积分低于等于该值的账号不再接单，避免把号用完；0 = 关闭', s.credit_floor, 0, 100000, '分') +
+        selectRow('guardRotation', '轮换策略', 'balanced 按「最久未使用」摊平用量；round_robin 严格轮流', s.rotation || 'balanced',
+          [['balanced', '均衡轮换（推荐）'], ['round_robin', '严格轮询']]) +
+        '<div class="panel-body" style="padding-top:0"><div class="hint">' +
+        '余额接近保底时会先向上游核对一次再决定是否使用；触发 429 或 5xx 的账号会按指数退避冷却，' +
+        '被上游判定「异常行为」的账号直接退出轮换，不会反复重试。</div></div>' +
+        '</div>' +
       '</div>' +
 
       '<div class="card" style="margin-top:16px"><div class="panel-head"><h3>账号实时状态</h3>' +
@@ -1342,7 +1373,9 @@
       guard_jitter_ms: Number($('#guardJitterMs').value || 0),
       guard_queue_timeout: Number($('#guardQueueTimeout').value || 30),
       guard_cooldown_429: Number($('#guardCooldown429').value || 180),
-      guard_cooldown_5xx: Number($('#guardCooldown5xx').value || 30)
+      guard_cooldown_5xx: Number($('#guardCooldown5xx').value || 30),
+      guard_credit_floor: Number($('#guardCreditFloor').value || 0),
+      guard_rotation: ($('#guardRotation') || {}).value || 'balanced'
     };
     btn.disabled = true;
     api('/api/guard', { method: 'PUT', body: body }).then(function (res) {

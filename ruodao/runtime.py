@@ -48,7 +48,8 @@ class Runtime(object):
             "zcode": ZCodeChannel(self),
             "gpt": OpenAICompatChannel(self),
         }
-        self.accounts = AccountManager(self.store, self.channels, self.log)
+        self.accounts = AccountManager(self.store, self.channels, self.log,
+                                       self.config)
         self.community = CommunityClient(self)
         self.guard = Guard(self)
         self.scheduler = None

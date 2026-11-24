@@ -36,6 +36,10 @@ DEFAULTS = {
     "guard_queue_timeout": 30,
     "guard_cooldown_429": 180,
     "guard_cooldown_5xx": 30,
+    # 轮换与保底：每个号至少留多少积分不消耗（0 = 关闭保底）
+    "guard_credit_floor": 1,
+    # balanced = 最久没用的先上（摊平用量）；round_robin = 严格轮询
+    "guard_rotation": "balanced",
     # 若道开源社区（评论与账号互通）
     "community_base": "https://ruodao.com",
     "community_slug": "ruodao2api",

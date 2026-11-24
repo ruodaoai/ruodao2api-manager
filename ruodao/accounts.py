@@ -1,6 +1,7 @@
 """Unified account pool: storage, rotation, cooldown and public views."""
 
 import hashlib
+import random
 import threading
 import time
 
@@ -37,11 +38,30 @@ def _looks_banned(reason=""):
     return any(marker in text for marker in _BAN_MARKERS)
 
 
+# 余额低于「保底线 + 该余量」时，取号前会现查一次余额，避免拿旧缓存把号刷穿。
+CREDIT_NEAR_FLOOR = 5
+CREDIT_RECHECK_SEC = 20
+# 余额低于「保底线 + 该余量」时，请求结束后异步刷新余额，缩短脏数据窗口。
+CREDIT_LOW_MARGIN = 50
+# 刷新登录态失败后的退避：5 分钟起，逐次翻倍，最长 6 小时。
+REFRESH_BACKOFF_MIN = 300
+REFRESH_BACKOFF_MAX = 6 * 3600
+
+
+def _fmt_credits(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return str(int(value)) if value.is_integer() else ("%g" % round(value, 2))
+
+
 class AccountManager(object):
-    def __init__(self, store, channels, log=None):
+    def __init__(self, store, channels, log=None, config=None):
         self.store = store
         self.channels = channels
         self.log = log or (lambda *a, **k: None)
+        self.config = config
         self.lock = threading.RLock()
         self._rr = {}
         self._affinity = {}
@@ -49,6 +69,8 @@ class AccountManager(object):
         self._strikes = {}
         self._last_used = {}
         self._last_balance_refresh = {}
+        self._refresh_backoff = {}
+        self._balance_pending = set()
         self._oauth = {}
 
     # -- basic CRUD -------------------------------------------------------
@@ -183,6 +205,113 @@ class AccountManager(object):
     def has_credential(self, account):
         return bool(self.credential(account))
 
+    # -- credits / floor --------------------------------------------------
+    def credit_floor(self):
+        """每个号至少保留多少积分不消耗；0 表示关闭保底。"""
+        try:
+            floor = int((self.config.get("guard_credit_floor", 1)
+                         if self.config else 1) or 0)
+        except Exception:
+            floor = 1
+        return max(0, floor)
+
+    def rotation_mode(self):
+        mode = str((self.config.get("guard_rotation", "balanced")
+                    if self.config else "balanced") or "balanced").strip().lower()
+        return mode if mode in ("balanced", "round_robin") else "balanced"
+
+    @staticmethod
+    def remaining_credits(account):
+        """剩余积分；不限量或还没查询过余额时返回 None。"""
+        credits = (account or {}).get("data", {}).get("credits")
+        if not isinstance(credits, dict) or credits.get("unlimited"):
+            return None
+        value = credits.get("remain")
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            return None
+
+    def credit_blocked(self, account):
+        """余额已到保底线：不再参与轮换，留 1 分给签到/保活。"""
+        floor = self.credit_floor()
+        if floor <= 0:
+            return False
+        remain = self.remaining_credits(account)
+        return remain is not None and remain <= floor
+
+    def _refresh_if_near_floor(self, account):
+        """余额快到保底时现查一次，避免用缓存里的旧余额把号刷穿。"""
+        floor = self.credit_floor()
+        if floor <= 0:
+            return account
+        remain = self.remaining_credits(account)
+        if remain is None or remain > floor + CREDIT_NEAR_FLOOR:
+            return account
+        now = time.time()
+        key = account.get("id") or ""
+        if now - self._last_balance_refresh.get(key, 0) < CREDIT_RECHECK_SEC:
+            return account
+        self._last_balance_refresh[key] = now
+        try:
+            self.refresh_balance(account, force=True)
+        except Exception:
+            pass
+        return account
+
+    def _watch_low_balance(self, account):
+        """余额不高时异步刷新，缩短「本地余额」和「上游真实余额」的差距。"""
+        floor = self.credit_floor()
+        if floor <= 0:
+            return
+        remain = self.remaining_credits(account)
+        if remain is None or remain > floor + CREDIT_LOW_MARGIN:
+            return
+        account_id = account.get("id") or ""
+        if time.time() - self._last_balance_refresh.get(account_id, 0) < 20:
+            return
+        with self.lock:
+            if account_id in self._balance_pending:
+                return
+            self._balance_pending.add(account_id)
+
+        def worker():
+            try:
+                fresh = self.store.get_account(account_id)
+                if fresh:
+                    self.refresh_balance(fresh, force=True)
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    self._balance_pending.discard(account_id)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # -- refresh backoff --------------------------------------------------
+    def _refresh_waiting(self, account_id):
+        item = self._refresh_backoff.get(account_id)
+        if not item:
+            return 0
+        remain = item[0] - time.time()
+        if remain <= 0:
+            self._refresh_backoff.pop(account_id, None)
+            return 0
+        return remain
+
+    def _note_refresh_failure(self, account, wait_hint=0):
+        account_id = account.get("id") or ""
+        with self.lock:
+            strikes = min(7, (self._refresh_backoff.get(account_id) or (0, 0))[1] + 1)
+            wait = max(int(wait_hint or 0),
+                       min(REFRESH_BACKOFF_MAX, REFRESH_BACKOFF_MIN * (2 ** (strikes - 1))))
+            self._refresh_backoff[account_id] = (time.time() + wait, strikes)
+        self.log("WARN", "刷新 %s 失败，%d 秒内不再重试（连续 %d 次）"
+                 % (account.get("name"), wait, strikes))
+        return wait
+
     def refresh_account(self, account, force=False):
         channel = self.channels.get(account.get("channel"))
         if not channel:
@@ -190,6 +319,10 @@ class AccountManager(object):
         data = account.get("data") or {}
         exp = util.normalize_epoch(data.get("expires_at"))
         if not force and exp and exp > time.time() + 600:
+            return False
+        waiting = self._refresh_waiting(account.get("id") or "")
+        if waiting and not force:
+            # 刚被上游限流/异常过，继续刷只会把风控打分拉满。
             return False
         try:
             changed = channel.refresh_account(account)
@@ -200,10 +333,15 @@ class AccountManager(object):
                 account["data"]["needs_login"] = True
                 self._auto_disable(account, exc.message or "凭证失效，需要重新登录")
                 self.store.save_account(account)
+            else:
+                self._note_refresh_failure(account, getattr(exc, "wait", 0))
             return False
         except Exception as exc:
             self.log("WARN", "刷新 %s 异常: %s" % (account.get("name"), exc))
+            self._note_refresh_failure(account)
             return False
+        with self.lock:
+            self._refresh_backoff.pop(account.get("id") or "", None)
         if changed:
             account["data"].pop("needs_login", None)
             account["data"].pop("auth_error", None)
@@ -226,6 +364,11 @@ class AccountManager(object):
         if not self.has_credential(account):
             raise UpstreamError("账号 %s 没有可用凭证" % account.get("name"),
                                 status=401, code="no_credential")
+        if self.credit_blocked(account):
+            raise UpstreamError(
+                "账号 %s 已到保底积分（保留 %s 分），不再消耗"
+                % (account.get("name"), _fmt_credits(self.credit_floor())),
+                status=503, code="credit_floor", retryable=False)
         return account
 
     # -- rotation ---------------------------------------------------------
@@ -274,7 +417,26 @@ class AccountManager(object):
         if not account:
             return
         status = getattr(error, "status", 502) if error else 502
+        code = str(getattr(error, "code", "") or "")
         account_id = account["id"]
+        if code == "credit_exhausted":
+            # 上游明确说没额度了：直接把本地余额归零，退出轮换等签到/充值恢复。
+            data = account.setdefault("data", {})
+            credits = data.get("credits")
+            if not isinstance(credits, dict):
+                credits = {}
+                data["credits"] = credits
+            credits["remain"] = 0
+            credits["updated_at"] = time.time()
+            data["credit_exhausted"] = True
+            data["credit_exhausted_at"] = time.time()
+            with self.lock:
+                self._cooldown[account_id] = (
+                    time.time() + 3600, "额度不足")
+            self.store.save_account(account)
+            self.log("WARN", "账号 %s 额度不足，已退出轮换：%s"
+                     % (account.get("name"), getattr(error, "message", "")))
+            return
         if status == 429:
             with self.lock:
                 strikes = min(4, self._strikes.get(account_id, 0) + 1)
@@ -313,16 +475,42 @@ class AccountManager(object):
     def mark_ok(self, account, model="", usage=None):
         if not account:
             return
+        now = time.time()
         with self.lock:
             self._cooldown.pop(account["id"], None)
             self._strikes.pop(account["id"], None)
-            self._last_used[account["id"]] = time.time()
+            self._last_used[account["id"]] = now
             if model:
                 by_model = account["data"].setdefault("usage_models", {})
                 by_model[model] = int(by_model.get(model) or 0) + 1
+        data = account.setdefault("data", {})
+        data["last_used_at"] = now
         if usage:
-            account["data"]["last_usage"] = usage
-            account["data"]["last_used_at"] = time.time()
+            data["last_usage"] = usage
+        try:
+            # 余额可能已被异步刷新线程改写，保存前先把最新余额合并回来，
+            # 避免用旧余额覆盖掉刚查到的新值（保底判断依赖它）。
+            fresh = self.store.get_account(account["id"])
+            fresh_data = (fresh or {}).get("data") or {}
+            if fresh_data.get("credits") is not None:
+                data["credits"] = fresh_data["credits"]
+                if fresh_data.get("credits_updated_at"):
+                    data["credits_updated_at"] = fresh_data["credits_updated_at"]
+            # 持久化最后使用时间：重启后仍按「最久没用」轮换，不会总从第一个号开始。
+            self.store.save_account(account)
+        except Exception:
+            pass
+        self._watch_low_balance(account)
+
+    def _last_used_of(self, account):
+        account_id = account.get("id") or ""
+        stamp = self._last_used.get(account_id)
+        if stamp:
+            return stamp
+        try:
+            return float((account.get("data") or {}).get("last_used_at") or 0)
+        except (TypeError, ValueError):
+            return 0.0
 
     def pick(self, channel, model="", exclude=None, affinity_key="",
              model_info=None):
@@ -348,6 +536,7 @@ class AccountManager(object):
                                 % CHANNEL_LABELS.get(channel, channel), status=503)
         channel_obj = self.channels.get(channel)
         ready = []
+        reserved = []
         for acc in accounts:
             if not self.has_credential(acc):
                 continue
@@ -362,8 +551,21 @@ class AccountManager(object):
                         continue
                 except Exception:
                     pass
+            self._refresh_if_near_floor(acc)
+            if self.credit_blocked(acc):
+                reserved.append(acc)
+                continue
             ready.append(acc)
         if not ready:
+            if reserved:
+                # 保底不是「最后再用」，而是彻底不碰：留住的积分用来保活和签到。
+                names = "、".join(str(a.get("name") or a.get("id")) for a in reserved[:5])
+                raise UpstreamError(
+                    "渠道 %s 的账号都已到保底积分（每号保留 %s 分，不再消耗）：%s。"
+                    "请添加新账号，或调低「每号保留积分」"
+                    % (CHANNEL_LABELS.get(channel, channel),
+                       _fmt_credits(self.credit_floor()), names),
+                    status=503, code="credit_floor", retryable=False)
             cooling = [(self._is_cooling(a["id"]), a) for a in accounts]
             cooling = [x for x in cooling if x[0] > 0]
             if cooling:
@@ -385,10 +587,14 @@ class AccountManager(object):
             for acc in ready:
                 if acc["id"] == hit:
                     return acc
-        with self.lock:
-            idx = self._rr.get(channel, 0)
-            self._rr[channel] = (idx + 1) % max(1, len(ready))
-        return ready[idx % len(ready)]
+        if self.rotation_mode() == "round_robin":
+            with self.lock:
+                idx = self._rr.get(channel, 0)
+                self._rr[channel] = (idx + 1) % max(1, len(ready))
+            return ready[idx % len(ready)]
+        # balanced：最久没用的先上，把请求摊到所有号上；完全没用过时随机，
+        # 避免每次重启都从同一个账号开始、被上游看出固定节奏。
+        return min(ready, key=lambda a: (self._last_used_of(a), random.random()))
 
     # -- status / views ---------------------------------------------------
     def status_of(self, account):
@@ -410,6 +616,8 @@ class AccountManager(object):
         can_refresh = bool(data.get("refresh_token") or data.get("personal_token"))
         if exp and exp <= time.time() and not can_refresh:
             return "expired", "已过期"
+        if self.credit_blocked(account):
+            return "reserve", "保底 %s 分·停用" % _fmt_credits(self.credit_floor())
         remain = self._is_cooling(account["id"])
         if remain:
             return "cooling", "冷却 %d 秒" % int(remain)
@@ -473,6 +681,10 @@ class AccountManager(object):
             "recheck_needed": bool(raw.get("needs_login") and not raw.get("restricted")),
             "restricted": bool(raw.get("restricted")),
             "restricted_reason": str(raw.get("restricted_reason") or ""),
+            "credit_floor": self.credit_floor(),
+            "credit_remaining": self.remaining_credits(account),
+            "credit_reserve": self.credit_blocked(account),
+            "last_used_at": self._last_used_of(account),
         }
         if channel:
             try:
@@ -518,6 +730,14 @@ class AccountManager(object):
             if result.get("plan"):
                 data["plan"] = result["plan"]
             data["credits_updated_at"] = time.time()
+            remain = self.remaining_credits(account)
+            if remain is not None and not self.credit_blocked(account):
+                # 余额回来了（签到 / 充值），解除额度不足标记。
+                data.pop("credit_exhausted", None)
+                data.pop("credit_exhausted_at", None)
+                if remain > 0:
+                    with self.lock:
+                        self._cooldown.pop(account["id"], None)
             self.store.save_account(account)
         return result
 
@@ -533,7 +753,7 @@ class AccountManager(object):
     def summary(self):
         accounts = self.list()
         out = {"total": len(accounts), "enabled": 0, "ready": 0,
-               "cooling": 0, "expired": 0, "channels": {}}
+               "cooling": 0, "expired": 0, "reserve": 0, "channels": {}}
         for acc in accounts:
             view = self.public(acc)
             if view["enabled"]:
@@ -544,6 +764,8 @@ class AccountManager(object):
                 out["cooling"] += 1
             elif view["status"] == "expired":
                 out["expired"] += 1
+            elif view["status"] == "reserve":
+                out["reserve"] += 1
             ch = view["channel"]
             slot = out["channels"].setdefault(ch, {
                 "label": CHANNEL_LABELS.get(ch, ch), "total": 0, "ready": 0,

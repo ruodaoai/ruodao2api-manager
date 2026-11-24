@@ -292,7 +292,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def _admin_error(self, status, message):
         self._json(status, {"ok": False, "error": message})
 
-    def _api_error(self, status, message, protocol="openai", retry_after=None):
+    def _api_error(self, status, message, protocol="openai", retry_after=None,
+                   code=""):
         headers = {}
         if retry_after:
             headers["Retry-After"] = str(max(1, int(retry_after)))
@@ -305,7 +306,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         else:
             self._json(status, {
                 "error": {"message": message, "type": "upstream_error",
-                          "code": str(status)},
+                          "code": str(code or status)},
             }, headers=headers)
 
     def _authorize_api(self):
@@ -738,7 +739,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 affinity = self._affinity_key("openai", payload)
                 include_thinking = False
         except UpstreamError as exc:
-            self._api_error(exc.status, exc.message, protocol)
+            self._api_error(exc.status, exc.message, protocol, code=exc.code)
             return
 
         payload["messages"] = normalize_messages(payload.get("messages"))
@@ -763,7 +764,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             result = self._run(candidates, payload, affinity)
         except UpstreamError as exc:
             self._api_error(exc.status, exc.message, protocol,
-                            retry_after=getattr(exc, "wait", None))
+                            retry_after=getattr(exc, "wait", None), code=exc.code)
             self._record(None, model, None, exc.status,
                          int((time.time() - started) * 1000),
                          exc.message, error_code=exc.code)
@@ -813,7 +814,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self.runtime.accounts.mark_error(result["account"], exc)
             self._record(result, model, None, exc.status, latency,
                          exc.message, error_code=exc.code)
-            self._api_error(exc.status, exc.message, protocol)
+            self._api_error(exc.status, exc.message, protocol, code=exc.code)
         except Exception as exc:
             latency = int((time.time() - started) * 1000)
             if result and result.get("account"):
@@ -1193,7 +1194,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                   "guard_daily_limit", "guard_max_concurrency",
                   "guard_global_concurrency", "guard_min_interval_ms",
                   "guard_jitter_ms", "guard_queue_timeout",
-                  "guard_cooldown_429", "guard_cooldown_5xx")
+                  "guard_cooldown_429", "guard_cooldown_5xx",
+                  "guard_credit_floor", "guard_rotation")
 
     def _admin_update_settings(self):
         body = self._read_json()

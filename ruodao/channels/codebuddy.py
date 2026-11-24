@@ -692,9 +692,14 @@ class CodeBuddyChannel(BaseChannel):
         if status == 429 or str(code) in ("6004", "429"):
             return UpstreamError("WorkBuddy 上游限流: %s" % message, status=429,
                                  code=str(code), retryable=True)
-        if status == 402 or str(code) in ("14018", "402"):
-            return UpstreamError("WorkBuddy 额度不足: %s" % message, status=429,
-                                 code=str(code), retryable=True)
+        if status == 402 or str(code) in ("14018", "402") or any(
+                marker in ban_text for marker in
+                ("余额不足", "积分不足", "insufficient credit", "credit exhausted")):
+            # 额度耗尽：这个号再打也只会失败，直接退出轮换等签到/充值恢复。
+            return UpstreamError("WorkBuddy 额度不足: %s" % (display_msg or message),
+                                 status=429, code="credit_exhausted",
+                                 retryable=False, detail=detail[:1000],
+                                 account_id=account.get("id"))
         return UpstreamError("WorkBuddy 上游错误: %s" % message, status=status,
                              code=str(code), retryable=status >= 500)
 

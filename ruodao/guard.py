@@ -105,6 +105,9 @@ class Guard(object):
                 self._cfg("guard_cooldown_429", 180), 180, 5, 1800),
             "cooldown_5xx": _int(
                 self._cfg("guard_cooldown_5xx", 30), 30, 1, 600),
+            "credit_floor": _int(
+                self._cfg("guard_credit_floor", 1), 1, 0, 100000),
+            "rotation": str(self._cfg("guard_rotation", "balanced") or "balanced"),
         }
 
     def cooldown_for(self, error):
