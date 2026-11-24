@@ -15,6 +15,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, account_io, util
+from .accounts import model_is_free
 from .errors import UpstreamError
 from .protocols.responses import ResponseStore, ResponsesStreamTranslator
 from .protocols.translate import (
@@ -576,7 +577,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     break
                 lease = None
                 try:
-                    self.runtime.accounts.ensure_ready(account)
+                    self.runtime.accounts.ensure_ready(account, model_info=model_info)
                     lease = self.runtime.guard.acquire(account)
                     iterator = channel.stream_chat(account, payload, raw_model)
                     first = next(iterator, None)
@@ -696,7 +697,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # 错误分类/冷却由 _run / _stream_result 负责；这里再标一次会把
             # account_restricted 之类覆盖成 needs_login，故只处理成功。
             if result and account and status < 400:
-                self.runtime.accounts.mark_ok(account, model=model, usage=usage)
+                self.runtime.accounts.mark_ok(
+                    account, model=model, usage=usage,
+                    charge=not model_is_free(result.get("model_info")))
         except Exception:
             pass
 

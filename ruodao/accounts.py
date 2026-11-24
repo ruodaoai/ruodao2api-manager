@@ -48,6 +48,24 @@ REFRESH_BACKOFF_MIN = 300
 REFRESH_BACKOFF_MAX = 6 * 3600
 
 
+# 免费模型不扣积分：这类请求不该占用「保底额度」，停用的号也可以接。
+_FREE_CREDIT_TEXTS = ("x0.00", "x0", "0", "0.0", "0.00", "免费", "free")
+
+
+def model_is_free(model_info):
+    """判断模型是否免费（不消耗积分）。"""
+    info = model_info if isinstance(model_info, dict) else {}
+    caps = info.get("capabilities")
+    if isinstance(caps, dict) and caps.get("free"):
+        return True
+    credits = str(info.get("credits") or "").strip().lower()
+    if credits and credits in _FREE_CREDIT_TEXTS:
+        return True
+    # 兜底：上游把免费模型直接命名成 xxx-free（如 hy4flash-free）。
+    raw = str(info.get("raw_id") or info.get("id") or "").strip().lower()
+    return raw.endswith("-free")
+
+
 def _fmt_credits(value):
     try:
         value = float(value)
@@ -349,7 +367,7 @@ class AccountManager(object):
             self.store.save_account(account)
         return changed
 
-    def ensure_ready(self, account):
+    def ensure_ready(self, account, model_info=None):
         data = account.get("data") or {}
         exp = util.normalize_epoch(data.get("expires_at"))
         if exp and exp <= time.time() + 300:
@@ -364,7 +382,7 @@ class AccountManager(object):
         if not self.has_credential(account):
             raise UpstreamError("账号 %s 没有可用凭证" % account.get("name"),
                                 status=401, code="no_credential")
-        if self.credit_blocked(account):
+        if self.credit_blocked(account) and not model_is_free(model_info):
             raise UpstreamError(
                 "账号 %s 已到保底积分（保留 %s 分），不再消耗"
                 % (account.get("name"), _fmt_credits(self.credit_floor())),
@@ -472,7 +490,7 @@ class AccountManager(object):
             self._auto_disable(account, getattr(error, "message", "") or "凭证失效，需要重新登录")
             self.store.save_account(account)
 
-    def mark_ok(self, account, model="", usage=None):
+    def mark_ok(self, account, model="", usage=None, charge=True):
         if not account:
             return
         now = time.time()
@@ -500,7 +518,15 @@ class AccountManager(object):
             self.store.save_account(account)
         except Exception:
             pass
-        self._watch_low_balance(account)
+        if charge:
+            # 免费模型不扣分，没必要为了核对余额反复打上游接口（容易触发风控）。
+            self._watch_low_balance(account)
+        elif self.credit_blocked(account):
+            # 保底号跑免费模型理论上不动余额；仍隔 10 分钟核对一次，
+            # 万一上游把「免费」改成收费，也能及时发现、把它请出轮换。
+            account_id = account.get("id") or ""
+            if time.time() - self._last_balance_refresh.get(account_id, 0) > 600:
+                self._watch_low_balance(account)
 
     def _last_used_of(self, account):
         account_id = account.get("id") or ""
@@ -512,11 +538,26 @@ class AccountManager(object):
         except (TypeError, ValueError):
             return 0.0
 
+    def free_usable(self, account):
+        """凭证还有效，就允许免费模型使用（停用 / 保底都放行）。"""
+        if not account or not self.has_credential(account):
+            return False
+        data = account.get("data") or {}
+        if data.get("restricted") or data.get("needs_login") or data.get("auto_disabled"):
+            return False
+        return True
+
     def pick(self, channel, model="", exclude=None, affinity_key="",
              model_info=None):
         exclude = set(exclude or [])
-        accounts = [a for a in self.list(channel) if a["enabled"]
-                    and a["id"] not in exclude]
+        free = model_is_free(model_info)
+        accounts = []
+        for acc in self.list(channel):
+            if acc["id"] in exclude:
+                continue
+            # 免费模型不耗分，停用/保底的号也能接；耗分模型只走启用中的号。
+            if acc["enabled"] or (free and self.free_usable(acc)):
+                accounts.append(acc)
         if not accounts:
             all_accounts = self.list(channel)
             blocked = [a for a in all_accounts
@@ -551,6 +592,10 @@ class AccountManager(object):
                         continue
                 except Exception:
                     pass
+            if free:
+                # 免费模型不扣分，保底余额原样留着，也不需要现查余额。
+                ready.append(acc)
+                continue
             self._refresh_if_near_floor(acc)
             if self.credit_blocked(acc):
                 reserved.append(acc)
@@ -607,7 +652,7 @@ class AccountManager(object):
         if not account.get("enabled"):
             if data.get("auto_disabled"):
                 return "expired", "凭证失效·需重新登录"
-            return "disabled", "已停用"
+            return "disabled", ("已停用·仅免费模型" if self.free_usable(account) else "已停用")
         if data.get("needs_login"):
             return "expired", "需重新登录"
         if not self.has_credential(account):
@@ -617,7 +662,7 @@ class AccountManager(object):
         if exp and exp <= time.time() and not can_refresh:
             return "expired", "已过期"
         if self.credit_blocked(account):
-            return "reserve", "保底 %s 分·停用" % _fmt_credits(self.credit_floor())
+            return "reserve", "保底 %s 分·仅免费模型" % _fmt_credits(self.credit_floor())
         remain = self._is_cooling(account["id"])
         if remain:
             return "cooling", "冷却 %d 秒" % int(remain)
@@ -684,6 +729,7 @@ class AccountManager(object):
             "credit_floor": self.credit_floor(),
             "credit_remaining": self.remaining_credits(account),
             "credit_reserve": self.credit_blocked(account),
+            "free_usable": self.free_usable(account),
             "last_used_at": self._last_used_of(account),
         }
         if channel:

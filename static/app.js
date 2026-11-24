@@ -497,7 +497,8 @@
       var unit = c.unit ? ' ' + c.unit : '';
       var sub = (acc.credits_updated_iso || c.updated_iso || '') + (unit ? unit : '');
       if (acc.credit_reserve && floor > 0) {
-        sub = '已到保底 ' + num(floor) + ' 分，暂停接单 · ' + sub;
+        var when = acc.credits_updated_iso || c.updated_iso || '';
+        sub = '已到保底 ' + num(floor) + ' 分，仅免费模型' + (when ? ' · ' + when : '');
         cls = 'low';
       }
       return { text: num(remain) + ' / ' + num(size), pct: pct, cls: cls, sub: sub };
@@ -567,7 +568,7 @@
       esc(channelLetter(acc.channel)) + '</div>' +
       '<div class="account-main"><div class="account-title"><strong>' + esc(acc.name || acc.nickname || '未命名') + '</strong>' +
       '<span class="pill">' + esc(meta.label) + '</span>' + statusPill(acc) +
-      (acc.enabled ? '' : '<span class="pill plain">已停用</span>') + '</div>' +
+      (acc.enabled || acc.status === 'disabled' ? '' : '<span class="pill plain">已停用</span>') + '</div>' +
       '<div class="account-meta">' + metaBits.map(function (x) { return x; }).join('') + '</div></div>' +
       '<div class="credit-box">' + (credit ?
         '<div class="credit-line"><b>' + esc(credit.text) + '</b><span>' +
@@ -604,7 +605,7 @@
     field('限制原因', acc.restricted_reason, true);
     field('余额更新', acc.credits_updated_iso || '');
     field('保底积分', Number(acc.credit_floor) > 0
-      ? (acc.credit_reserve ? '已到保底，暂停接单' : '保留 ' + num(acc.credit_floor) + ' 分')
+      ? (acc.credit_reserve ? '已到保底，仅免费模型可用' : '保留 ' + num(acc.credit_floor) + ' 分')
       : '未开启');
     field('最后使用', acc.last_used_at ? fmtTime(acc.last_used_at) : '');
     if (data.source) { field('凭证来源', data.source); }
@@ -651,7 +652,8 @@
     view.innerHTML =
       '<div class="section-head" style="margin-top:0"><div><h2>账号池</h2>' +
       '<div class="sub">' + (floor > 0
-        ? '均衡轮换已开启，每个号保留 ' + floor + ' 分不消耗' + (reserve ? '（' + reserve + ' 个已到保底）' : '')
+        ? '均衡轮换已开启，每个号保留 ' + floor + ' 分不消耗' + (reserve ? '（' + reserve + ' 个已到保底）' : '') +
+          '；免费模型（如 hy4flash-free）不受保底和停用限制'
         : '轮询与失败切换已自动处理') + '；Token 仅保存在本机数据库</div></div></div>' +
       '<div class="toolbar"><div class="filters">' + filters + '</div>' +
       '<div style="display:flex;gap:8px;align-items:center">' +

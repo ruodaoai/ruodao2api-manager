@@ -1,7 +1,7 @@
 {
   "name": "ruodao2api-desktop",
   "productName": "Ruodao2API",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "Ruodao2API Windows desktop shell",
   "main": "main.js",
