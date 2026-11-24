@@ -1239,6 +1239,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": bool(result.get("ok")), "result": result,
                              "account": self.runtime.accounts.public(account)})
             return
+        if action == "unrestrict":
+            # 仅供申诉成功后手动清除本地标记；被封状态下清除无效，会再次被标记。
+            data = account.get("data") or {}
+            for key in ("restricted", "restricted_reason", "restricted_at"):
+                data.pop(key, None)
+            self.runtime.accounts.save(account)
+            self.runtime.accounts.log("INFO", "清除限制标记：%s" % account.get("name"))
+            self._json(200, {"ok": True,
+                             "account": self.runtime.accounts.public(account)})
+            return
         raise UpstreamError("未知操作：%s" % action, status=404)
 
     def _admin_scan(self, channel_name):

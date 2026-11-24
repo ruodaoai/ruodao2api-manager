@@ -488,7 +488,7 @@
     var cls = 'pill';
     if (acc.status === 'ready') { cls += ' green'; }
     else if (acc.status === 'cooling' || acc.status === 'warn') { cls += ' amber'; }
-    else if (acc.status === 'expired') { cls += ' red'; }
+    else if (acc.status === 'expired' || acc.status === 'restricted') { cls += ' red'; }
     return '<span class="' + cls + '">' + esc(acc.status_label || acc.status) + '</span>';
   }
 
@@ -512,6 +512,10 @@
       actions.push('<button class="btn sm soft" type="button" data-action="relogin" data-channel="' +
         esc(acc.channel) + '" data-realm="' + esc(acc.realm) + '">重新登录</button>');
     }
+    if (acc.restricted) {
+      actions.push('<button class="btn sm ghost" type="button" data-action="acc-action" data-op="unrestrict" data-id="' +
+        esc(acc.id) + '" title="仅在官方申诉成功后使用；仍被限制时清除无效">解除标记</button>');
+    }
     actions.push('<button class="btn sm ghost" type="button" data-action="toggle-account" data-id="' +
       esc(acc.id) + '" data-enabled="' + (acc.enabled ? '0' : '1') + '">' +
       (acc.enabled ? '停用' : '启用') + '</button>');
@@ -524,6 +528,9 @@
     if (acc.org_name) { metaBits.push('<span>' + esc(acc.org_name) + '</span>'); }
     if (acc.base_url) { metaBits.push('<span class="mono">' + esc(acc.base_url) + '</span>'); }
     if (acc.expires_at) { metaBits.push('<span>到期 ' + esc(fmtTime(acc.expires_at)) + '</span>'); }
+    if (acc.restricted && acc.restricted_reason) {
+      metaBits.push('<span>' + esc(acc.restricted_reason) + '</span>');
+    }
     if (acc.uid) { metaBits.push('<span class="mono">' + esc(acc.uid) + '</span>'); }
 
     return '<div class="account-row' + (acc.enabled ? '' : ' disabled') + '">' +
@@ -565,6 +572,7 @@
     field('最后签到', acc.last_checkin ? acc.last_checkin + '（' +
       timeAgo(data.last_checkin_at) + '）' : '');
     field('签到结果', acc.last_checkin_message, true);
+    field('限制原因', acc.restricted_reason, true);
     field('余额更新', acc.credits_updated_iso || '');
     if (data.source) { field('凭证来源', data.source); }
     if (data.base_url) { field('上游地址', data.base_url, true); }
@@ -2247,6 +2255,8 @@
         } else if (op === 'test') {
           var detail = res.result || {};
           toast(detail.message || (res.ok ? '连接正常' : '测试失败'), res.ok ? 'ok' : 'err');
+        } else if (op === 'unrestrict') {
+          toast('已清除本地限制标记', 'ok');
         }
         return reloadCore();
       }).catch(function (e) {

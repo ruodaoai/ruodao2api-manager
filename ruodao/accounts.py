@@ -72,11 +72,30 @@ class AccountManager(object):
         self.log("INFO", "添加账号 %s/%s" % (channel, acc["name"]))
         return acc
 
+    def _migrate_legacy_flags(self, account):
+        """把旧版误判成「需重新登录」的风控账号纠正过来。"""
+        if not account:
+            return account
+        data = account.get("data") or {}
+        reason = str(data.get("auth_error") or "")
+        if data.get("needs_login") and (
+                "request illegal" in reason.lower() or "异常行为" in reason):
+            data["restricted"] = True
+            data["restricted_reason"] = (
+                "账号存在异常行为，已被限制使用；重新登录无效，请在官方客户端申诉")
+            data["restricted_at"] = account.get("updated_at") or time.time()
+            data.pop("needs_login", None)
+            data.pop("auth_error", None)
+            self.store.save_account(account)
+            self.log("WARN", "纠正历史误判：%s 实际为上游风控限制" % account.get("name"))
+        return account
+
     def get(self, account_id):
-        return self.store.get_account(account_id)
+        return self._migrate_legacy_flags(self.store.get_account(account_id))
 
     def list(self, channel=None):
-        return self.store.list_accounts(channel)
+        return [self._migrate_legacy_flags(a)
+                for a in self.store.list_accounts(channel)]
 
     def delete(self, account_id):
         acc = self.store.get_account(account_id)
@@ -147,6 +166,10 @@ class AccountManager(object):
         exp = util.normalize_epoch(data.get("expires_at"))
         if exp and exp <= time.time() + 300:
             self.refresh_account(account, force=True)
+        if data.get("restricted"):
+            raise UpstreamError("账号 %s 已被上游风控限制使用：%s"
+                                % (account.get("name"), data.get("restricted_reason") or ""),
+                                status=403, code="account_restricted", retryable=False)
         if data.get("needs_login"):
             raise UpstreamError("账号 %s 需要重新登录" % account.get("name"),
                                 status=401, code="auth_expired")
@@ -220,7 +243,16 @@ class AccountManager(object):
             with self.lock:
                 self._cooldown[account_id] = (time.time() + cooldown,
                                               str(getattr(error, "message", error) or "")[:200])
-        if status in (401, 403):
+        if getattr(error, "code", "") == "account_restricted":
+            # 上游风控封号：重登无效，不能标成 needs_login 误导用户反复扫码。
+            data = account["data"]
+            data["restricted"] = True
+            data["restricted_reason"] = str(getattr(error, "message", error) or "")[:500]
+            data["restricted_at"] = time.time()
+            data.pop("needs_login", None)
+            data.pop("auth_error", None)
+            self.store.save_account(account)
+        elif status in (401, 403):
             account["data"]["needs_login"] = True
             account["data"]["auth_error"] = str(getattr(error, "message", error) or "")[:300]
             self.store.save_account(account)
@@ -253,7 +285,7 @@ class AccountManager(object):
             if not self.has_credential(acc):
                 continue
             data = acc.get("data") or {}
-            if data.get("needs_login"):
+            if data.get("needs_login") or data.get("restricted"):
                 continue
             if self._is_cooling(acc["id"]):
                 continue
@@ -271,6 +303,13 @@ class AccountManager(object):
                 wait = int(min(x[0] for x in cooling)) + 1
                 raise UpstreamError("该渠道账号都在冷却中，请 %d 秒后重试" % wait,
                                     status=429, code="cooling", retryable=True)
+            blocked = [a for a in accounts
+                       if (a.get("data") or {}).get("restricted")]
+            if blocked and len(blocked) == len(accounts):
+                raise UpstreamError(
+                    "渠道 %s 的账号被上游风控限制使用（重新登录无效），请换号或在官方客户端申诉"
+                    % CHANNEL_LABELS.get(channel, channel),
+                    status=403, code="account_restricted", retryable=False)
             raise UpstreamError("渠道 %s 的账号缺少凭证或需要重新登录"
                                 % CHANNEL_LABELS.get(channel, channel), status=503)
 
@@ -289,6 +328,8 @@ class AccountManager(object):
         data = account.get("data") or {}
         if not account.get("enabled"):
             return "disabled", "已停用"
+        if data.get("restricted"):
+            return "restricted", "已被上游限制"
         if data.get("needs_login"):
             return "expired", "需重新登录"
         if not self.has_credential(account):
@@ -357,7 +398,9 @@ class AccountManager(object):
             "last_checkin_message": raw.get("last_checkin_message") or "",
             "data": data,
             "checkin_supported": bool(channel and channel.supports_checkin),
-            "recheck_needed": bool(raw.get("needs_login")),
+            "recheck_needed": bool(raw.get("needs_login") and not raw.get("restricted")),
+            "restricted": bool(raw.get("restricted")),
+            "restricted_reason": str(raw.get("restricted_reason") or ""),
         }
         if channel:
             try:
@@ -378,7 +421,7 @@ class AccountManager(object):
         if not self.has_credential(account):
             return False
         data = account.get("data") or {}
-        if data.get("needs_login"):
+        if data.get("needs_login") or data.get("restricted"):
             return False
         return True
 

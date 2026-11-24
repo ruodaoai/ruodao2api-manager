@@ -652,14 +652,37 @@ class CodeBuddyChannel(BaseChannel):
     def _http_error(self, status, detail, obj, account):
         code = _envelope(status, obj)
         message = ""
+        display_msg = ""
+        display_tips = ""
         if isinstance(obj, dict):
             message = str(obj.get("msg") or obj.get("message") or "")
             err = obj.get("error")
             if isinstance(err, dict):
                 message = message or str(err.get("message") or "")
+            display = obj.get("displayMsg")
+            if isinstance(display, dict):
+                display_msg = str(display.get("zh") or display.get("zh-hant")
+                                  or display.get("en") or "")
+            tips = obj.get("displayTips")
+            if isinstance(tips, dict):
+                display_tips = str(tips.get("zh") or tips.get("zh-hant")
+                                   or tips.get("en") or "")
         message = message or detail[:300] or ("HTTP %s" % status)
+        # 11140 + request illegal 是上游风控「账号存在异常行为，已被限制使用」，
+        # 不是登录态失效；重新扫码登录不会解封。必须原样透出，不能误报成需要重登。
+        restricted = (code == 11140 and (
+            "request illegal" in detail.lower()
+            or "异常行为" in detail
+            or "restricted" in display_msg.lower()))
+        if restricted:
+            text = display_msg or "账号被上游限制使用"
+            if display_tips:
+                text += "；" + display_tips
+            return UpstreamError(text, status=403, code="account_restricted",
+                                 retryable=False, detail=detail[:1000],
+                                 account_id=account.get("id"))
         if status in (401, 403) or str(code) in ("12153", "401", "403"):
-            return AuthExpired("WorkBuddy 登录态失效: %s" % message,
+            return AuthExpired("WorkBuddy 登录态失效: %s" % (display_msg or message),
                                account_id=account.get("id"))
         if status == 429 or str(code) in ("6004", "429"):
             return UpstreamError("WorkBuddy 上游限流: %s" % message, status=429,
@@ -1212,6 +1235,10 @@ class CodeBuddyChannel(BaseChannel):
                 "path": self._pool_root(path)}
 
     def validate_account(self, account):
+        data = account.get("data") or {}
+        if data.get("restricted"):
+            return {"ok": False,
+                    "message": data.get("restricted_reason") or "账号被上游限制使用"}
         try:
             result = self.fetch_account_usage(account)
         except Exception as exc:
