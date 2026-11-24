@@ -355,10 +355,15 @@ python app.py --no-scheduler   # 本次启动不跑定时任务
 ### 9.1 用量口径
 
 - **请求数**：每成功或失败转发一次记一条；
-- **输入 Token**：优先取上游返回的 `usage.prompt_tokens`，上游没给时按消息长度估算；
-- **输出 Token**：同上，取 `usage.completion_tokens`；
-- **错误数**：状态码 ≥ 400 计入，明细里能点开看错误文本；
-- **耗时**：从收到请求到最后一个字节，流式请求也按首字节到结束计。
+- **输入 / 输出 Token**：优先取上游返回的 `usage.prompt_tokens` / `completion_tokens`，上游没给时按消息长度估算；
+- **缓存 / 推理 Token**：读取上游的 `prompt_tokens_details.cached_tokens`、`completion_tokens_details.reasoning_tokens` 等字段，上游不返回则为 0；
+- **首字延迟**：从收到请求到拿到第一段上游内容的时间；非流式请求通常等于总耗时；
+- **总耗时**：从收到请求到最后一个字节；
+- **来源**：客户端类型（Codex / Claude Code / Cursor / Python 等，按 User-Agent 识别）和来源 IP；
+- **请求 ID**：优先用客户端传的 `X-Request-Id`，没有就自动生成，方便和客户端日志对齐；
+- **错误数**：状态码 ≥ 400 计入，明细里能点开看错误码与错误文本。
+
+请求日志默认按 **7 天** 展示，可在右上角切换 24 小时 / 30 天；表格支持按渠道、状态（成功/失败）、模型包含、关键字（密钥 / 账号 / 请求 ID / IP）筛选，底部可翻页和切换每页 20 / 50 / 100 条。点每行右侧「详情」可展开请求 ID、端点、上游模型、缓存读写、推理 Token、错误码与 User-Agent。
 
 ### 9.2 日志级别
 

@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import uuid
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -29,6 +30,53 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
                           "static")
 API_KEY_HEADERS = ("authorization", "x-api-key", "api-key")
 MAX_ATTEMPTS_PER_CHANNEL = 3
+
+
+def _client_label(user_agent, headers=None):
+    """Short, human-readable client name for the request log."""
+    ua = str(user_agent or "")
+    low = ua.lower()
+    title = ""
+    if headers is not None:
+        try:
+            title = str(headers.get("X-Title") or headers.get("X-App") or "")
+        except Exception:
+            title = ""
+    blob = (low + " " + title.lower()).strip()
+    if "codex" in blob:
+        return "Codex"
+    if "claude" in blob or "anthropic" in blob:
+        return "Claude Code"
+    if "cursor" in blob:
+        return "Cursor"
+    if "windsurf" in blob:
+        return "Windsurf"
+    if "vscode" in blob or "visual studio code" in blob:
+        return "VS Code"
+    if "python" in blob:
+        return "Python"
+    if "node" in blob or "openai-node" in blob:
+        return "Node.js"
+    if "curl" in blob:
+        return "curl"
+    if "okhttp" in blob:
+        return "OkHttp"
+    if title:
+        return title[:40]
+    head = ua.split("/")[0].strip()
+    return head[:40] if head else "未知"
+
+
+def _reasoning_label(request):
+    value = request.get("reasoning_effort")
+    reasoning = request.get("reasoning")
+    if not value and isinstance(reasoning, dict):
+        value = reasoning.get("effort") or reasoning.get("level")
+    thinking = request.get("thinking")
+    if not value and isinstance(thinking, dict):
+        if thinking.get("type") == "enabled":
+            value = "thinking"
+    return str(value or "")[:32]
 
 
 def _multipart_parts(raw, content_type):
@@ -541,6 +589,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         "model_info": model_info,
                         "iterator": iterator,
                         "first": first,
+                        "first_at": time.time(),
                         "lease": lease,
                     }
                 except UpstreamError as exc:
@@ -592,10 +641,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    def _record(self, result, model, usage, status, latency_ms, error=""):
+    def _record(self, result, model, usage, status, latency_ms, error="",
+                error_code=""):
         try:
             account = result.get("account") if result else None
             usage = util.normalize_usage(usage) or {}
+            meta = getattr(self, "_usage_meta", None) or {}
+            started = float(getattr(self, "_request_started", 0) or 0)
+            first_at = (result or {}).get("first_at")
+            first_ms = 0
+            if first_at and started:
+                first_ms = max(0, int((float(first_at) - started) * 1000))
+            prompt_details = (usage.get("prompt_tokens_details")
+                              or usage.get("input_tokens_details") or {})
+            completion_details = (usage.get("completion_tokens_details")
+                                  or usage.get("output_tokens_details") or {})
+            cache_read = (usage.get("cache_read_input_tokens")
+                          or prompt_details.get("cached_tokens")
+                          or prompt_details.get("cache_read_input_tokens") or 0)
+            cache_write = (usage.get("cache_creation_input_tokens")
+                           or prompt_details.get("cache_creation_input_tokens")
+                           or prompt_details.get("cache_write_tokens") or 0)
+            reasoning_tokens = (usage.get("reasoning_tokens")
+                                or completion_details.get("reasoning_tokens") or 0)
+            model_info = (result or {}).get("model_info") or {}
             self.runtime.store.add_usage({
                 "channel": (result or {}).get("channel_name") or "",
                 "account_id": (account or {}).get("id") or "",
@@ -609,13 +678,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "status": status,
                 "latency_ms": latency_ms,
                 "error": error,
+                "error_code": error_code,
+                "request_id": meta.get("request_id") or "",
+                "endpoint": meta.get("endpoint") or "",
+                "client": meta.get("client") or "",
+                "client_ip": meta.get("client_ip") or "",
+                "user_agent": meta.get("user_agent") or "",
+                "reasoning": meta.get("reasoning") or "",
+                "stream": meta.get("stream") or 0,
+                "upstream_model": str(model_info.get("raw_id") or ""),
+                "first_token_ms": first_ms,
+                "cache_read_tokens": int(cache_read or 0),
+                "cache_write_tokens": int(cache_write or 0),
+                "reasoning_tokens": int(reasoning_tokens or 0),
             })
-            if result and account:
-                if status < 400:
-                    self.runtime.accounts.mark_ok(account, model=model, usage=usage)
-                else:
-                    self.runtime.accounts.mark_error(account, UpstreamError(
-                        error or "请求失败", status=status))
+            # 错误分类/冷却由 _run / _stream_result 负责；这里再标一次会把
+            # account_restricted 之类覆盖成 needs_login，故只处理成功。
+            if result and account and status < 400:
+                self.runtime.accounts.mark_ok(account, model=model, usage=usage)
         except Exception:
             pass
 
@@ -665,14 +745,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if not model:
             self._api_error(400, "缺少 model 参数", protocol)
             return
+        self._request_started = started
+        ua = str(self.headers.get("User-Agent") or "")
+        forwarded = str(self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        request_id = str(self.headers.get("X-Request-Id") or "").strip()
+        self._usage_meta = {
+            "request_id": request_id or ("req_" + uuid.uuid4().hex[:16]),
+            "endpoint": self.path.split("?")[0],
+            "client": _client_label(ua, self.headers),
+            "client_ip": forwarded or str((self.client_address or [""])[0]),
+            "user_agent": ua,
+            "reasoning": _reasoning_label(request),
+            "stream": 1 if stream else 0,
+        }
         try:
             candidates = self._candidates_for(model)
             result = self._run(candidates, payload, affinity)
         except UpstreamError as exc:
             self._api_error(exc.status, exc.message, protocol,
                             retry_after=getattr(exc, "wait", None))
-            self._record(None, model, None, exc.status, int((time.time() - started) * 1000),
-                         exc.message)
+            self._record(None, model, None, exc.status,
+                         int((time.time() - started) * 1000),
+                         exc.message, error_code=exc.code)
             return
 
         channel_name = result["channel_name"]
@@ -715,11 +809,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._json(200, body, headers=headers)
         except UpstreamError as exc:
             latency = int((time.time() - started) * 1000)
-            self._record(result, model, None, exc.status, latency, exc.message)
+            if result and result.get("account"):
+                self.runtime.accounts.mark_error(result["account"], exc)
+            self._record(result, model, None, exc.status, latency,
+                         exc.message, error_code=exc.code)
             self._api_error(exc.status, exc.message, protocol)
         except Exception as exc:
             latency = int((time.time() - started) * 1000)
-            self._record(result, model, None, 500, latency, str(exc))
+            if result and result.get("account"):
+                self.runtime.accounts.mark_error(
+                    result["account"], UpstreamError(str(exc), status=500))
+            self._record(result, model, None, 500, latency, str(exc),
+                         error_code="internal_error")
             self._api_error(500, "上游响应处理失败：%s" % exc, protocol)
 
     @staticmethod
@@ -809,7 +910,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             latency = int((time.time() - started) * 1000)
-            self._record(result, model, usage, 499, latency, "客户端断开")
+            self._record(result, model, usage, 499, latency, "客户端断开",
+                         error_code="client_closed")
             return
         except Exception as exc:
             error = exc
@@ -826,7 +928,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "响应中断 model=%s account=%s status=%s：%s"
                 % (model, (result.get("account") or {}).get("name"), status,
                    message[:600]))
-            self._record(result, model, usage, status, latency, message)
+            self._record(result, model, usage, status, latency, message,
+                         error_code=str(getattr(error, "code", "") or ""))
             if protocol == "openai":
                 self._sse_data({"error": {"message": message,
                                           "type": "upstream_error",
@@ -975,17 +1078,31 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/usage" and method == "GET":
                 qs = util.query_string(self)
+
+                def arg(name, default=""):
+                    return (qs.get(name) or [default])[0]
+
+                def int_arg(name, default, low=1, high=100000):
+                    try:
+                        value = int(arg(name, str(default)))
+                    except Exception:
+                        value = default
+                    return max(low, min(value, high))
                 try:
-                    since = float((qs.get("since") or ["0"])[0])
+                    since = float(arg("since", "0"))
                 except Exception:
                     since = 0
                 if not since:
                     since = time.time() - 86400
-                self._json(200, {
-                    "summary": self.runtime.store.usage_summary(since),
-                    "recent": self.runtime.store.usage_recent(
-                        int((qs.get("limit") or ["50"])[0])),
-                })
+                page = int_arg("page", 1, 1, 1000000)
+                page_size = int_arg("page_size", 20, 5, 200)
+                data = self.runtime.store.usage_page(
+                    since=since, page=page, page_size=page_size,
+                    channel=arg("channel"), model=arg("model"),
+                    status=arg("status"), query=arg("q"))
+                data["summary"] = self.runtime.store.usage_summary(since)
+                data["recent"] = self.runtime.store.usage_recent(20)
+                self._json(200, data)
                 return
             if path == "/api/events" and method == "GET":
                 qs = util.query_string(self)

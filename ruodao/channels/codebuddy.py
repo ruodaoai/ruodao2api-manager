@@ -668,16 +668,21 @@ class CodeBuddyChannel(BaseChannel):
                 display_tips = str(tips.get("zh") or tips.get("zh-hant")
                                    or tips.get("en") or "")
         message = message or detail[:300] or ("HTTP %s" % status)
-        # 11140 + request illegal 是上游风控「账号存在异常行为，已被限制使用」，
+        # 11140 + request illegal 是上游风控「账号存在异常行为，已被封禁」，
         # 不是登录态失效；重新扫码登录不会解封。必须原样透出，不能误报成需要重登。
-        restricted = (code == 11140 and (
-            "request illegal" in detail.lower()
-            or "异常行为" in detail
-            or "restricted" in display_msg.lower()))
+        ban_text = " ".join((detail, message, display_msg, display_tips)).lower()
+        ban_markers = ("request illegal", "异常行为", "restricted", "封禁",
+                       "被限制", "限制使用", "account_restricted")
+        restricted = (str(code) == "11140" and any(m in ban_text for m in ban_markers))
+        if not restricted and any(m in ban_text for m in (
+                "异常行为", "封禁", "被限制", "限制使用")):
+            restricted = True
         if restricted:
-            text = display_msg or "账号被上游限制使用"
+            text = display_msg or "账号已被封禁"
             if display_tips:
                 text += "；" + display_tips
+            if "封禁" not in text:
+                text = "账号已被封禁：" + text
             return UpstreamError(text, status=403, code="account_restricted",
                                  retryable=False, detail=detail[:1000],
                                  account_id=account.get("id"))
@@ -1238,7 +1243,7 @@ class CodeBuddyChannel(BaseChannel):
         data = account.get("data") or {}
         if data.get("restricted"):
             return {"ok": False,
-                    "message": data.get("restricted_reason") or "账号被上游限制使用"}
+                    "message": data.get("restricted_reason") or "账号已被封禁"}
         try:
             result = self.fetch_account_usage(account)
         except Exception as exc:

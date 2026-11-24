@@ -25,6 +25,17 @@ REALM_LABELS = {
 _SECRET_MARKERS = ("token", "secret", "apikey", "api_key", "password",
                    "private", "credential")
 
+# 上游风控/封禁的特征词；这些账号重新扫码登录无效，必须和凭证失效区分开。
+_BAN_MARKERS = (
+    "request illegal", "异常行为", "restricted", "封禁", "被限制",
+    "限制使用", "account_restricted",
+)
+
+
+def _looks_banned(reason=""):
+    text = str(reason or "").lower()
+    return any(marker in text for marker in _BAN_MARKERS)
+
 
 class AccountManager(object):
     def __init__(self, store, channels, log=None):
@@ -55,6 +66,10 @@ class AccountManager(object):
             existing["name"] = name or existing.get("name") or merged.get("nickname") or uid or channel
             existing["realm"] = realm or existing.get("realm") or ""
             existing["enabled"] = True
+            merged_data = existing.setdefault("data", {})
+            merged_data.pop("auto_disabled", None)
+            merged_data.pop("auto_disabled_reason", None)
+            merged_data.pop("auto_disabled_at", None)
             self.store.save_account(existing)
             self.log("INFO", "更新账号 %s/%s" % (channel, existing["name"]))
             return existing
@@ -72,22 +87,55 @@ class AccountManager(object):
         self.log("INFO", "添加账号 %s/%s" % (channel, acc["name"]))
         return acc
 
+    def _auto_disable(self, account, reason=""):
+        """凭证失效时自动停用账号，避免界面显示成可用但实际不可用。"""
+        if not account or not account.get("enabled"):
+            return False
+        data = account.setdefault("data", {})
+        account["enabled"] = False
+        data["auto_disabled"] = True
+        data["auto_disabled_reason"] = str(reason or "凭证失效，需要重新登录")[:200]
+        data["auto_disabled_at"] = time.time()
+        self.store.save_account(account)
+        self.log("WARN", "账号 %s 已自动置为不可用：%s"
+                 % (account.get("name"), data["auto_disabled_reason"]))
+        return True
+
+    def _reenable_if_auto(self, account):
+        """凭证恢复后重新启用被自动停用的账号。"""
+        if not account or account.get("enabled"):
+            return False
+        data = account.setdefault("data", {})
+        if not data.get("auto_disabled"):
+            return False
+        account["enabled"] = True
+        data.pop("auto_disabled", None)
+        data.pop("auto_disabled_reason", None)
+        data.pop("auto_disabled_at", None)
+        self.store.save_account(account)
+        self.log("INFO", "账号 %s 凭证已恢复，重新启用" % account.get("name"))
+        return True
+
     def _migrate_legacy_flags(self, account):
         """把旧版误判成「需重新登录」的风控账号纠正过来。"""
         if not account:
             return account
         data = account.get("data") or {}
-        reason = str(data.get("auth_error") or "")
-        if data.get("needs_login") and (
-                "request illegal" in reason.lower() or "异常行为" in reason):
+        reason = " ".join(str(data.get(k) or "") for k in (
+            "auth_error", "auto_disabled_reason", "restricted_reason"))
+        if (data.get("needs_login") or data.get("auto_disabled")) and _looks_banned(reason):
+            account["enabled"] = False
             data["restricted"] = True
             data["restricted_reason"] = (
-                "账号存在异常行为，已被限制使用；重新登录无效，请在官方客户端申诉")
+                "账号存在异常行为，已被封禁；重新登录无效，请在官方客户端申诉")
             data["restricted_at"] = account.get("updated_at") or time.time()
-            data.pop("needs_login", None)
-            data.pop("auth_error", None)
+            for key in ("needs_login", "auth_error", "auto_disabled",
+                        "auto_disabled_reason", "auto_disabled_at"):
+                data.pop(key, None)
             self.store.save_account(account)
-            self.log("WARN", "纠正历史误判：%s 实际为上游风控限制" % account.get("name"))
+            self.log("WARN", "纠正历史误判：%s 实际已被上游封禁" % account.get("name"))
+        if data.get("needs_login") and account.get("enabled"):
+            self._auto_disable(account, "凭证失效，需要重新登录")
         return account
 
     def get(self, account_id):
@@ -150,6 +198,7 @@ class AccountManager(object):
             if exc.status in (401, 403):
                 account["data"]["auth_error"] = exc.message
                 account["data"]["needs_login"] = True
+                self._auto_disable(account, exc.message or "凭证失效，需要重新登录")
                 self.store.save_account(account)
             return False
         except Exception as exc:
@@ -158,6 +207,7 @@ class AccountManager(object):
         if changed:
             account["data"].pop("needs_login", None)
             account["data"].pop("auth_error", None)
+            self._reenable_if_auto(account)
             self.store.save_account(account)
         return changed
 
@@ -246,15 +296,18 @@ class AccountManager(object):
         if getattr(error, "code", "") == "account_restricted":
             # 上游风控封号：重登无效，不能标成 needs_login 误导用户反复扫码。
             data = account["data"]
+            account["enabled"] = False
             data["restricted"] = True
             data["restricted_reason"] = str(getattr(error, "message", error) or "")[:500]
             data["restricted_at"] = time.time()
-            data.pop("needs_login", None)
-            data.pop("auth_error", None)
+            for key in ("needs_login", "auth_error", "auto_disabled",
+                        "auto_disabled_reason", "auto_disabled_at"):
+                data.pop(key, None)
             self.store.save_account(account)
         elif status in (401, 403):
             account["data"]["needs_login"] = True
             account["data"]["auth_error"] = str(getattr(error, "message", error) or "")[:300]
+            self._auto_disable(account, getattr(error, "message", "") or "凭证失效，需要重新登录")
             self.store.save_account(account)
 
     def mark_ok(self, account, model="", usage=None):
@@ -277,6 +330,20 @@ class AccountManager(object):
         accounts = [a for a in self.list(channel) if a["enabled"]
                     and a["id"] not in exclude]
         if not accounts:
+            all_accounts = self.list(channel)
+            blocked = [a for a in all_accounts
+                       if (a.get("data") or {}).get("restricted")]
+            if blocked and len(blocked) == len(all_accounts):
+                raise UpstreamError(
+                    "渠道 %s 的账号已被封禁（重新登录无效），请换号或在官方客户端申诉"
+                    % CHANNEL_LABELS.get(channel, channel),
+                    status=403, code="account_restricted", retryable=False)
+            auto = [a for a in all_accounts
+                    if (a.get("data") or {}).get("auto_disabled")]
+            if auto:
+                raise UpstreamError(
+                    "渠道 %s 的账号因凭证失效已自动停用，请重新登录或启用"
+                    % CHANNEL_LABELS.get(channel, channel), status=503)
             raise UpstreamError("渠道 %s 没有可用账号，请先在面板添加"
                                 % CHANNEL_LABELS.get(channel, channel), status=503)
         channel_obj = self.channels.get(channel)
@@ -307,7 +374,7 @@ class AccountManager(object):
                        if (a.get("data") or {}).get("restricted")]
             if blocked and len(blocked) == len(accounts):
                 raise UpstreamError(
-                    "渠道 %s 的账号被上游风控限制使用（重新登录无效），请换号或在官方客户端申诉"
+                    "渠道 %s 的账号已被封禁（重新登录无效），请换号或在官方客户端申诉"
                     % CHANNEL_LABELS.get(channel, channel),
                     status=403, code="account_restricted", retryable=False)
             raise UpstreamError("渠道 %s 的账号缺少凭证或需要重新登录"
@@ -326,10 +393,15 @@ class AccountManager(object):
     # -- status / views ---------------------------------------------------
     def status_of(self, account):
         data = account.get("data") or {}
+        banned_reason = _looks_banned(data.get("restricted_reason")
+                                      or data.get("auto_disabled_reason")
+                                      or data.get("auth_error"))
+        if data.get("restricted") or banned_reason:
+            return "restricted", "已被封禁"
         if not account.get("enabled"):
+            if data.get("auto_disabled"):
+                return "expired", "凭证失效·需重新登录"
             return "disabled", "已停用"
-        if data.get("restricted"):
-            return "restricted", "已被上游限制"
         if data.get("needs_login"):
             return "expired", "需重新登录"
         if not self.has_credential(account):

@@ -510,6 +510,38 @@ td.num { font-variant-numeric: tabular-nums; }
 
 /* ---------- usage ---------- */
 .usage-summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+.usage-card .panel-head { align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.usage-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; min-width: 0; }
+.usage-filters .input { height: 34px; min-width: 120px; }
+.usage-filters #usageModel, .usage-filters #usageQuery { min-width: 150px; flex: 1; max-width: 220px; }
+.usage-filters select.input { min-width: 110px; flex: 0 0 auto; }
+.usage-table th, .usage-table td { vertical-align: top; }
+.usage-table td { font-size: 12px; }
+.usage-key { max-width: 86px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-model { min-width: 0; }
+.usage-model-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.usage-model-line .model-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-model-line .pill { flex: 0 0 auto; padding: 0 5px; font-size: 10px; }
+.usage-latency { display: flex; flex-direction: column; gap: 1px; font-size: 10.5px;
+  color: var(--faint); white-space: nowrap; }
+.usage-latency span:first-child { color: var(--muted); }
+.usage-detail-btn { padding: 2px 8px; white-space: nowrap; }
+.usage-token { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.usage-token b { font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.usage-token span { color: var(--faint); font-size: 10.5px; white-space: nowrap; }
+.usage-sub { font-size: 10.5px; margin-top: 1px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.usage-error { color: var(--red); font-size: 10.5px; max-width: 130px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.usage-detail-row td { background: var(--panel-soft); padding: 0 !important; }
+.usage-detail { display: flex; flex-wrap: wrap; gap: 8px 26px; padding: 12px 16px;
+  font-size: 11.5px; color: var(--muted); }
+.usage-detail .k { color: var(--faint); margin-right: 6px; }
+.usage-detail .k::after { content: "："; }
+.usage-pagination { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 12px 16px; border-top: 1px solid var(--line); }
+.usage-pagination .page-info { margin-right: auto; color: var(--faint); font-size: 12px; }
+.usage-page-size { width: 96px; height: 30px; padding: 0 8px; }
 .channel-bars { display: grid; gap: 14px; }
 .channel-bar-row { display: grid; gap: 6px; font-size: 12px; }
 .channel-bar-row .meta { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }

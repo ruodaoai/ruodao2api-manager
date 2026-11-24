@@ -79,12 +79,29 @@ class Store(object):
             self._ensure_columns("usage", {
                 "api_key_id": "TEXT NOT NULL DEFAULT ''",
                 "api_key_name": "TEXT NOT NULL DEFAULT ''",
+                "request_id": "TEXT NOT NULL DEFAULT ''",
+                "endpoint": "TEXT NOT NULL DEFAULT ''",
+                "client": "TEXT NOT NULL DEFAULT ''",
+                "client_ip": "TEXT NOT NULL DEFAULT ''",
+                "user_agent": "TEXT NOT NULL DEFAULT ''",
+                "reasoning": "TEXT NOT NULL DEFAULT ''",
+                "upstream_model": "TEXT NOT NULL DEFAULT ''",
+                "first_token_ms": "INTEGER NOT NULL DEFAULT 0",
+                "cache_read_tokens": "INTEGER NOT NULL DEFAULT 0",
+                "cache_write_tokens": "INTEGER NOT NULL DEFAULT 0",
+                "reasoning_tokens": "INTEGER NOT NULL DEFAULT 0",
+                "error_code": "TEXT NOT NULL DEFAULT ''",
+                "stream": "INTEGER NOT NULL DEFAULT 0",
             })
             self._ensure_columns("api_keys", {
                 "channel": "TEXT NOT NULL DEFAULT ''",
             })
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_usage_key_ts ON usage(api_key_id, ts)")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_usage_model_ts ON usage(model, ts)")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_usage_client_ts ON usage(client, ts)")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
             self.db.commit()
@@ -279,15 +296,37 @@ class Store(object):
             self.db.execute(
                 "INSERT INTO usage(ts, channel, account_id, account_name, "
                 "api_key_id, api_key_name, model, prompt_tokens, "
-                "completion_tokens, total_tokens, status, latency_ms, error) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (float(record.get("ts") or util.now()), record.get("channel") or "",
-                 record.get("account_id") or "", record.get("account_name") or "",
-                 record.get("api_key_id") or "", record.get("api_key_name") or "",
-                 record.get("model") or "", int(record.get("prompt_tokens") or 0),
+                "completion_tokens, total_tokens, status, latency_ms, error, "
+                "request_id, endpoint, client, client_ip, user_agent, reasoning, "
+                "upstream_model, first_token_ms, cache_read_tokens, "
+                "cache_write_tokens, reasoning_tokens, error_code, stream) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (float(record.get("ts") or util.now()),
+                 record.get("channel") or "",
+                 record.get("account_id") or "",
+                 record.get("account_name") or "",
+                 record.get("api_key_id") or "",
+                 record.get("api_key_name") or "",
+                 record.get("model") or "",
+                 int(record.get("prompt_tokens") or 0),
                  int(record.get("completion_tokens") or 0),
-                 int(record.get("total_tokens") or 0), int(record.get("status") or 200),
-                 int(record.get("latency_ms") or 0), str(record.get("error") or "")[:500]))
+                 int(record.get("total_tokens") or 0),
+                 int(record.get("status") or 200),
+                 int(record.get("latency_ms") or 0),
+                 str(record.get("error") or "")[:500],
+                 str(record.get("request_id") or "")[:64],
+                 str(record.get("endpoint") or "")[:80],
+                 str(record.get("client") or "")[:60],
+                 str(record.get("client_ip") or "")[:64],
+                 str(record.get("user_agent") or "")[:300],
+                 str(record.get("reasoning") or "")[:32],
+                 str(record.get("upstream_model") or "")[:120],
+                 int(record.get("first_token_ms") or 0),
+                 int(record.get("cache_read_tokens") or 0),
+                 int(record.get("cache_write_tokens") or 0),
+                 int(record.get("reasoning_tokens") or 0),
+                 str(record.get("error_code") or "")[:64],
+                 1 if record.get("stream") else 0))
             self.db.commit()
 
     def usage_count_account(self, account_id, since):
@@ -303,7 +342,10 @@ class Store(object):
             row = self.db.execute(
                 "SELECT COUNT(*) n, COALESCE(SUM(prompt_tokens),0) p, "
                 "COALESCE(SUM(completion_tokens),0) c, COALESCE(SUM(total_tokens),0) t, "
-                "COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) e "
+                "COALESCE(SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) e, "
+                "COALESCE(AVG(NULLIF(latency_ms,0)),0) al, "
+                "COALESCE(AVG(NULLIF(first_token_ms,0)),0) af, "
+                "COALESCE(SUM(cache_read_tokens+cache_write_tokens),0) ct "
                 "FROM usage WHERE ts>=?", (since,)).fetchone()
             by = self.db.execute(
                 "SELECT channel, COUNT(*) n, COALESCE(SUM(total_tokens),0) t "
@@ -314,6 +356,9 @@ class Store(object):
             "completion_tokens": int(row["c"] or 0),
             "total_tokens": int(row["t"] or 0),
             "errors": int(row["e"] or 0),
+            "avg_latency_ms": int(row["al"] or 0),
+            "avg_first_token_ms": int(row["af"] or 0),
+            "cache_tokens": int(row["ct"] or 0),
             "by_channel": {r["channel"]: {"requests": int(r["n"] or 0),
                                           "total_tokens": int(r["t"] or 0)}
                            for r in by},
@@ -325,6 +370,52 @@ class Store(object):
                 "SELECT * FROM usage ORDER BY id DESC LIMIT ?",
                 (max(1, min(int(limit or 50), 500)),)).fetchall()
         return [dict(r) for r in rows]
+
+    def usage_page(self, since=0, until=0, page=1, page_size=20,
+                   channel="", model="", status="", query=""):
+        """Paginated request log with the filters used by the usage panel."""
+        where = ["ts>=?"]
+        args = [float(since or 0)]
+        if until:
+            where.append("ts<?")
+            args.append(float(until))
+        if channel:
+            where.append("channel=?")
+            args.append(str(channel))
+        if model:
+            where.append("(model LIKE ? OR upstream_model LIKE ?)")
+            like = "%" + str(model) + "%"
+            args.extend([like, like])
+        status = str(status or "").strip().lower()
+        if status == "ok":
+            where.append("status<400")
+        elif status == "error":
+            where.append("status>=400")
+        elif status.isdigit():
+            where.append("status=?")
+            args.append(int(status))
+        query = str(query or "").strip()
+        if query:
+            like = "%" + query + "%"
+            where.append("(request_id LIKE ? OR api_key_name LIKE ? "
+                         "OR account_name LIKE ? OR account_id LIKE ? "
+                         "OR model LIKE ? OR client_ip LIKE ? "
+                         "OR client LIKE ? OR error LIKE ?)")
+            args.extend([like] * 8)
+        clause = " WHERE " + " AND ".join(where)
+        page_size = max(5, min(int(page_size or 20), 200))
+        with self.lock:
+            row = self.db.execute("SELECT COUNT(*) n FROM usage" + clause,
+                                  args).fetchone()
+            total = int(row["n"] or 0)
+            pages = max(1, (total + page_size - 1) // page_size)
+            page = max(1, min(int(page or 1), pages))
+            rows = self.db.execute(
+                "SELECT * FROM usage" + clause +
+                " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+                args + [page_size, (page - 1) * page_size]).fetchall()
+        return {"items": [dict(r) for r in rows], "total": total,
+                "page": page, "page_size": page_size, "pages": pages}
 
     def prune_usage(self, days=90):
         cutoff = util.now() - max(1, int(days)) * 86400

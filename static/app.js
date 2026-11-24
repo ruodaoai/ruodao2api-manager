@@ -25,7 +25,11 @@
     modelFilter: 'all',
     modelQuery: '',
     logFilter: 'all',
-    usageRange: 86400,
+    usageRange: 604800,
+    usagePage: 1,
+    usagePageSize: 20,
+    usageFilter: { channel: '', model: '', status: '', q: '' },
+    usageExpanded: {},
     quickstart: 'openai',
     expanded: {},
     busy: {},
@@ -65,6 +69,20 @@
     if (isNaN(d.getTime())) { return '—'; }
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
       ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function fmtTimeSec(ts) {
+    if (!ts) { return '—'; }
+    var d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) { return '—'; }
+    return fmtDate(ts) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) +
+      ':' + pad(d.getSeconds());
+  }
+
+  function shortId(value) {
+    var text = String(value || '');
+    if (!text) { return '—'; }
+    return text.length > 18 ? text.slice(0, 8) + '…' + text.slice(-6) : text;
   }
 
   function fmtDate(ts) {
@@ -231,7 +249,17 @@
 
   function loadUsage() {
     var since = Math.floor(Date.now() / 1000 - state.usageRange);
-    return api('/api/usage?since=' + since + '&limit=80').then(function (data) { state.usage = data; });
+    var filter = state.usageFilter || {};
+    var params = ['since=' + since, 'page=' + (state.usagePage || 1),
+      'page_size=' + (state.usagePageSize || 20)];
+    ['channel', 'model', 'status', 'q'].forEach(function (key) {
+      var value = String(filter[key] || '').trim();
+      if (value) { params.push(key + '=' + encodeURIComponent(value)); }
+    });
+    return api('/api/usage?' + params.join('&')).then(function (data) {
+      state.usage = data;
+      if (data.page) { state.usagePage = data.page; }
+    });
   }
 
   function loadGuard() {
@@ -1017,11 +1045,66 @@
   }
 
   // ----------------------------------------------------------------- usage
+  function usageTokenCell(r) {
+    var cache = Number(r.cache_read_tokens || 0) + Number(r.cache_write_tokens || 0);
+    return '<div class="usage-token"><b>' + compact(r.total_tokens) + '</b>' +
+      '<span>入 ' + compact(r.prompt_tokens) + ' · 出 ' + compact(r.completion_tokens) + '</span>' +
+      (cache ? '<span>缓存 ' + compact(cache) + '</span>' : '') + '</div>';
+  }
+
+  function usageDetail(r) {
+    var items = [];
+    function item(label, value) {
+      if (value === undefined || value === null || value === '') { return; }
+      items.push('<div><span class="k">' + esc(label) + '</span>' + esc(value) + '</div>');
+    }
+    item('请求 ID', r.request_id);
+    item('端点', r.endpoint);
+    item('上游模型', r.upstream_model);
+    item('缓存读/写', num(r.cache_read_tokens) + ' / ' + num(r.cache_write_tokens));
+    item('推理 Token', r.reasoning_tokens ? num(r.reasoning_tokens) : '');
+    item('User-Agent', r.user_agent);
+    item('错误码', r.error_code);
+    item('错误', r.error);
+    return '<div class="usage-detail">' + (items.join('') ||
+      '<div class="faint">这次请求没有额外明细</div>') + '</div>';
+  }
+
+  function usagePager(data) {
+    var page = Number(data.page || 1);
+    var pages = Number(data.pages || 1);
+    var total = Number(data.total || 0);
+    var size = Number(data.page_size || 20);
+    var from = Math.max(1, Math.min(page - 2, Math.max(1, pages - 4)));
+    var to = Math.min(pages, from + 4);
+    var buttons = '';
+    for (var i = from; i <= to; i += 1) {
+      buttons += '<button type="button" class="btn sm ' + (i === page ? 'primary' : 'ghost') +
+        '" data-action="usage-page" data-page="' + i + '">' + i + '</button>';
+    }
+    return '<div class="usage-pagination">' +
+      '<span class="page-info">共 ' + num(total) + ' 条 · ' +
+      (total ? '第 ' + ((page - 1) * size + 1) + '–' +
+        Math.min(total, page * size) + ' 条' : '暂无记录') +
+      '</span>' +
+      '<button type="button" class="btn sm ghost" data-action="usage-page" data-page="' +
+      (page - 1) + '"' + (page <= 1 ? ' disabled' : '') + '>上一页</button>' +
+      buttons +
+      '<button type="button" class="btn sm ghost" data-action="usage-page" data-page="' +
+      (page + 1) + '"' + (page >= pages ? ' disabled' : '') + '>下一页</button>' +
+      '<select class="input usage-page-size" id="usagePageSize" title="每页条数">' +
+      [20, 50, 100].map(function (n) {
+        return '<option value="' + n + '"' + (size === n ? ' selected' : '') + '>' +
+          n + ' 条/页</option>';
+      }).join('') + '</select></div>';
+  }
+
   function renderUsage() {
     var view = $('#view-usage');
-    var data = state.usage || { summary: {}, recent: [] };
+    var data = state.usage || { summary: {}, items: [], recent: [], total: 0, page: 1, pages: 1 };
     var s = data.summary || {};
-    var recent = data.recent || [];
+    var items = data.items || data.recent || [];
+    var filter = state.usageFilter || {};
     var by = s.by_channel || {};
     var max = 1;
     Object.keys(by).forEach(function (k) { max = Math.max(max, Number(by[k].total_tokens || 0)); });
@@ -1034,23 +1117,55 @@
         '</div><div class="bar"><i style="width:' +
         Math.round(Number(item.total_tokens || 0) / max * 100) + '%"></i></div></div>';
     }).join('');
-    var rows = recent.map(function (r) {
-      return '<tr><td class="nowrap faint">' + esc(fmtTime(r.ts)) + '</td>' +
-        '<td><span class="pill' + (r.channel ? '' : ' plain') + '">' +
-        esc(r.channel ? channelMeta(r.channel).label : '未路由') + '</span></td>' +
-        '<td>' + esc(r.account_name || '—') + '</td>' +
-        '<td class="model-id">' + esc(r.model || '—') + '</td>' +
-        '<td class="num">' + num(r.prompt_tokens) + '</td>' +
-        '<td class="num">' + num(r.completion_tokens) + '</td>' +
-        '<td class="num">' + num(r.total_tokens) + '</td>' +
-        '<td><span class="status-code ' + (r.status < 400 ? 'ok' : 'bad') + '">' + esc(r.status) + '</span>' +
-        (r.error ? '<div class="faint" style="font-size:10px;max-width:220px;overflow:hidden;' +
-          'text-overflow:ellipsis;white-space:nowrap" title="' + esc(r.error) + '">' + esc(r.error) + '</div>' : '') +
-        '</td><td class="num faint">' + num(r.latency_ms) + ' ms</td></tr>';
+
+    var channels = {};
+    (state.accounts || []).forEach(function (a) { channels[a.channel] = true; });
+    Object.keys(by).forEach(function (key) { if (key) { channels[key] = true; } });
+    var channelOptions = '<option value="">全部渠道</option>' + Object.keys(channels).map(function (key) {
+      return '<option value="' + esc(key) + '"' + (filter.channel === key ? ' selected' : '') + '>' +
+        esc(channelMeta(key).label) + '</option>';
     }).join('');
+
+    var rows = items.map(function (r) {
+      var expanded = !!state.usageExpanded[r.id];
+      var status = Number(r.status || 0);
+      var first = Number(r.first_token_ms || 0);
+      var cache = Number(r.cache_read_tokens || 0) + Number(r.cache_write_tokens || 0);
+      var row = '<tr>' +
+        '<td class="nowrap faint">' + esc(fmtTimeSec(r.ts)) + '</td>' +
+        '<td class="usage-key" title="' + esc(r.api_key_name || '') + '">' +
+        esc(r.api_key_name || '—') + '</td>' +
+        '<td><span class="pill plain">' + esc(r.client || '—') + '</span>' +
+        '<div class="faint usage-sub mono">' + esc(r.client_ip || '—') + '</div></td>' +
+        '<td>' + esc(r.account_name || '—') +
+        (r.account_id ? '<div class="faint usage-sub mono" title="' + esc(r.account_id) + '">' +
+          esc(shortId(r.account_id)) + '</div>' : '') + '</td>' +
+        '<td class="usage-model"><div class="usage-model-line"><span class="model-id" title="' +
+        esc(r.model || '') + '">' + esc(r.model || '—') + '</span>' +
+        (r.reasoning ? '<span class="pill blue">' + esc(r.reasoning) + '</span>' : '') + '</div>' +
+        (r.upstream_model && r.upstream_model !== r.model ?
+          '<div class="faint usage-sub" title="' + esc(r.upstream_model) + '">' +
+          esc(r.upstream_model) + '</div>' : '') + '</td>' +
+        '<td><span class="status-code ' + (status < 400 ? 'ok' : 'bad') + '">' + esc(status) + '</span>' +
+        (r.error_code && status >= 400 ? '<div class="faint usage-sub mono">' +
+          esc(r.error_code) + '</div>' : '') +
+        (r.error ? '<div class="usage-error" title="' + esc(r.error) + '">' +
+          esc(r.error) + '</div>' : '') + '</td>' +
+        '<td class="usage-latency"><span>首字 ' + (first ? num(first) + ' ms' : '—') +
+        '</span><span>总 ' + num(r.latency_ms) + ' ms</span></td>' +
+        '<td>' + usageTokenCell(r) + '</td>' +
+        '<td><button type="button" class="btn sm ghost usage-detail-btn" data-action="usage-detail" data-id="' +
+        esc(r.id) + '">' + (expanded ? '收起' : '详情') + '</button></td>' +
+        '</tr>';
+      if (expanded) {
+        row += '<tr class="usage-detail-row"><td colspan="9">' + usageDetail(r) + '</td></tr>';
+      }
+      return row;
+    }).join('');
+
     view.innerHTML =
-      '<div class="section-head" style="margin-top:0"><div><h2>用量统计</h2>' +
-      '<div class="sub">按请求记录聚合，数据保存在本机 SQLite</div></div>' +
+      '<div class="section-head" style="margin-top:0"><div><h2>请求日志</h2>' +
+      '<div class="sub">每次调用的时间、来源、账号、模型、Token 与延迟；数据保存在本机 SQLite</div></div>' +
       '<div class="seg"><button type="button" data-action="usage-range" data-range="86400" class="' +
       (state.usageRange === 86400 ? 'active' : '') + '">24 小时</button>' +
       '<button type="button" data-action="usage-range" data-range="604800" class="' +
@@ -1059,21 +1174,43 @@
       (state.usageRange === 2592000 ? 'active' : '') + '">30 天</button></div></div>' +
       '<div class="usage-summary">' +
       statCard('请求数', compact(s.requests), '失败 ' + compact(s.errors) + ' 次') +
-      statCard('输入 Token', compact(s.prompt_tokens), '提示词') +
-      statCard('输出 Token', compact(s.completion_tokens), '生成') +
-      statCard('总 Token', compact(s.total_tokens), '按请求合计') +
+      statCard('输入 / 输出', compact(s.prompt_tokens) + ' / ' + compact(s.completion_tokens), 'Token') +
+      statCard('总 Token', compact(s.total_tokens), s.cache_tokens ?
+        '缓存命中 ' + compact(s.cache_tokens) : '按请求合计') +
+      statCard('平均首字 / 耗时', (s.avg_first_token_ms ? compact(s.avg_first_token_ms) + ' / ' : '') +
+        compact(s.avg_latency_ms) + ' ms', '所选时段') +
       '</div>' +
-      '<div class="split usage-split" style="margin-top:0">' +
-      '<div class="card"><div class="panel-head"><h3>渠道分布</h3><span class="pill plain">Token</span></div>' +
-      '<div class="panel-body">' + (bars ? '<div class="channel-bars">' + bars + '</div>' :
-        '<div class="empty" style="padding:24px">暂无数据</div>') + '</div></div>' +
-      '<div class="card"><div class="panel-head"><h3>请求明细</h3>' +
+      '<div class="card usage-card">' +
+      '<div class="panel-head"><div class="usage-filters">' +
+      '<select class="input" id="usageChannel">' + channelOptions + '</select>' +
+      '<select class="input" id="usageStatus">' +
+      ['', 'ok', 'error'].map(function (v) {
+        var label = v === 'ok' ? '成功' : (v === 'error' ? '失败' : '全部状态');
+        return '<option value="' + v + '"' + (filter.status === v ? ' selected' : '') + '>' +
+          label + '</option>';
+      }).join('') + '</select>' +
+      '<input class="input" id="usageModel" placeholder="模型包含…" value="' +
+      esc(filter.model || '') + '">' +
+      '<input class="input" id="usageQuery" placeholder="密钥 / 账号 / 请求 ID / IP" value="' +
+      esc(filter.q || '') + '">' +
+      '<button class="btn sm primary" type="button" data-action="usage-apply">筛选</button>' +
+      '<button class="btn sm ghost" type="button" data-action="usage-reset">重置</button>' +
+      '</div>' +
       '<button class="btn sm ghost" type="button" data-action="refresh-usage">刷新</button></div>' +
-      (rows ? '<div class="table-wrap"><table><thead><tr><th>时间</th><th>渠道</th><th>账号</th><th>模型</th>' +
-        '<th>输入</th><th>输出</th><th>总 Token</th><th>状态</th><th>耗时</th></tr></thead><tbody>' +
-        rows + '</tbody></table></div>'
-        : '<div class="empty"><strong>所选时段没有请求</strong>调用一次 /v1/chat/completions 后会出现在这里。</div>') +
-      '</div></div>';
+      (rows ? '<div class="table-wrap"><table class="usage-table">' +
+        '<colgroup><col style="width:142px"><col style="width:86px"><col style="width:104px">' +
+        '<col style="width:124px"><col><col style="width:112px"><col style="width:96px">' +
+        '<col style="width:98px"><col style="width:54px"></colgroup>' +
+        '<thead><tr><th>时间</th><th>密钥</th><th>来源</th><th>账号</th><th>模型</th>' +
+        '<th>状态</th><th>延迟</th><th>Token</th><th></th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table></div>' +
+        usagePager(data)
+        : '<div class="empty"><strong>没有匹配的请求</strong>调用一次 /v1/chat/completions 后会出现在这里。</div>') +
+      '</div>' +
+      '<div class="card" style="margin-top:16px"><div class="panel-head"><h3>渠道分布</h3>' +
+      '<span class="pill plain">Token</span></div><div class="panel-body">' +
+      (bars ? '<div class="channel-bars">' + bars + '</div>' :
+        '<div class="empty" style="padding:24px">暂无数据</div>') + '</div></div>';
   }
 
   // ----------------------------------------------------------------- guard
@@ -2486,6 +2623,28 @@
       refreshModels(action);
     } else if (type === 'usage-range') {
       state.usageRange = Number(action.dataset.range || 86400);
+      state.usagePage = 1;
+      loadUsage().then(renderUsage).catch(function (e) { toast(e.message, 'err'); });
+    } else if (type === 'usage-page') {
+      state.usagePage = Math.max(1, Number(action.dataset.page || 1));
+      loadUsage().then(renderUsage).catch(function (e) { toast(e.message, 'err'); });
+    } else if (type === 'usage-detail') {
+      var usageId = action.dataset.id;
+      if (state.usageExpanded[usageId]) { delete state.usageExpanded[usageId]; }
+      else { state.usageExpanded[usageId] = true; }
+      renderUsage();
+    } else if (type === 'usage-apply') {
+      state.usageFilter = {
+        channel: ($('#usageChannel') || {}).value || '',
+        status: ($('#usageStatus') || {}).value || '',
+        model: ($('#usageModel') || {}).value || '',
+        q: ($('#usageQuery') || {}).value || ''
+      };
+      state.usagePage = 1;
+      loadUsage().then(renderUsage).catch(function (e) { toast(e.message, 'err'); });
+    } else if (type === 'usage-reset') {
+      state.usageFilter = { channel: '', model: '', status: '', q: '' };
+      state.usagePage = 1;
       loadUsage().then(renderUsage).catch(function (e) { toast(e.message, 'err'); });
     } else if (type === 'log-filter') {
       state.logFilter = action.dataset.level || 'all';
@@ -2603,7 +2762,14 @@
     });
     document.addEventListener('change', function (event) {
       var input = event.target;
-      if (!input || input.id !== 'communityImageInput') { return; }
+      if (!input) { return; }
+      if (input.id === 'usagePageSize') {
+        state.usagePageSize = Math.max(5, Number(input.value || 20));
+        state.usagePage = 1;
+        loadUsage().then(renderUsage).catch(function (e) { toast(e.message, 'err'); });
+        return;
+      }
+      if (input.id !== 'communityImageInput') { return; }
       // 必须先拷成数组：清空 value 会让 FileList 一起变空
       var files = Array.prototype.slice.call(input.files || []);
       input.value = '';
@@ -2703,6 +2869,12 @@
       if (event.key === 'Enter' && event.target.id === 'modelSearch') {
         event.preventDefault();
         renderModelGroups();
+      }
+      if (event.key === 'Enter' && (event.target.id === 'usageModel' ||
+          event.target.id === 'usageQuery')) {
+        event.preventDefault();
+        var applyBtn = document.querySelector('[data-action="usage-apply"]');
+        if (applyBtn) { applyBtn.click(); }
       }
     });
 

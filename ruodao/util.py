@@ -158,9 +158,16 @@ def normalize_usage(usage):
         total = prompt + completion
     out = {"prompt_tokens": prompt, "completion_tokens": completion,
            "total_tokens": total}
-    details = usage.get("prompt_tokens_details")
-    if isinstance(details, dict):
-        out["prompt_tokens_details"] = details
+    for key in ("prompt_tokens_details", "completion_tokens_details",
+                "input_tokens_details", "output_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict):
+            out[key] = details
+    # Some upstreams put cache figures at the top level instead of *_details.
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens",
+                "reasoning_tokens"):
+        if usage.get(key) is not None:
+            out[key] = usage.get(key)
     return out
 
 
