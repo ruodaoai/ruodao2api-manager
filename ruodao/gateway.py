@@ -1361,6 +1361,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": bool(result.get("ok")), "result": result,
                              "account": self.runtime.accounts.public(account)})
             return
+        if action == "logout":
+            result = channel.logout(account)
+            self._json(200, {"ok": True, "result": result,
+                             "account": self.runtime.accounts.public(account)})
+            return
         if action == "unrestrict":
             # 仅供申诉成功后手动清除本地标记；被封状态下清除无效，会再次被标记。
             data = account.get("data") or {}

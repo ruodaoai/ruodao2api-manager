@@ -41,6 +41,7 @@ PATH_REFRESH = "/v2/plugin/auth/token/refresh"
 PATH_ENTERPRISE_MODELS = "/console/enterprises/personal/models"
 PATH_V3_CONFIG = "/v3/config"
 PATH_ENTERPRISE_USAGE = "/v2/billing/meter/get-enterprise-user-usage"
+PATH_LOGOUT = "/v2/plugin/auth/logout"
 
 CLIENT_VERSION = os.environ.get("RUODAO_WORKBUDDY_VERSION", "5.5.4").strip() or "5.5.4"
 CLI_VERSION = os.environ.get("RUODAO_WORKBUDDY_CLI_VERSION", "2.137.1").strip() or "2.137.1"
@@ -866,6 +867,40 @@ class CodeBuddyChannel(BaseChannel):
             except Exception:
                 continue
         return util.normalize_epoch(text)
+
+    def logout(self, account):
+        """Revoke upstream refreshToken and wipe local credentials.
+
+        ponytail: clears only plugin tokens; official-client sessions created
+        elsewhere keep their own storage and are out of reach from here.
+        """
+        data = account.get("data") or {}
+        realm = _realm_of(data)
+        refresh = str(data.get("refresh_token") or "").strip()
+        revoked = False
+        detail = ""
+        if refresh:
+            headers = _base_headers(realm, str(data.get("access_token") or ""),
+                                    str(data.get("uid") or ""))
+            headers["X-Refresh-Token"] = refresh
+            status, obj, raw = util.http_json(
+                _realm(realm)["chat_base"] + PATH_LOGOUT, method="POST",
+                headers=headers, body={}, timeout=30)
+            code = _envelope(status, obj)
+            detail = str((obj or {}).get("msg") or "")[:200]
+            if status < 400 and code == 0:
+                revoked = True
+        for key in ("access_token", "refresh_token", "device_token",
+                    "expires_at", "personal_token"):
+            data.pop(key, None)
+        data["needs_login"] = True
+        data["auth_error"] = "已手动注销登录" if revoked else "已注销本地凭证"
+        data["logged_out_at"] = time.time()
+        self.save(account)
+        self.app.accounts.log(
+            "INFO", "注销登录 %s/%s：上游吊销=%s" % (
+                account.get("channel"), account.get("name"), revoked))
+        return {"ok": True, "revoked": revoked, "message": detail}
 
     def checkin(self, account):
         data = account.get("data") or {}

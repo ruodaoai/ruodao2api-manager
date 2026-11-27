@@ -538,6 +538,15 @@
       esc(acc.id) + '">刷新</button>');
     actions.push('<button class="btn sm" type="button" data-action="acc-action" data-op="test" data-id="' +
       esc(acc.id) + '">测试</button>');
+    if (acc.channel === 'codebuddy') {
+      actions.push('<button class="btn sm ghost" type="button" data-action="change-password" data-id="' +
+        esc(acc.id) + '" data-realm="' + esc(acc.realm || 'cn') + '" data-name="' + esc(acc.name) +
+        '" title="修改密码会让该手机号在所有设备上的登录全部失效">改密码</button>');
+    }
+    if (acc.channel === 'codebuddy' && acc.has_refresh_token) {
+      actions.push('<button class="btn sm ghost" type="button" data-action="acc-action" data-op="logout" data-id="' +
+        esc(acc.id) + '" title="吊销上游 refreshToken 并清空本机凭证，其他设备登录会失效">注销登录</button>');
+    }
     if (acc.recheck_needed) {
       actions.push('<button class="btn sm soft" type="button" data-action="relogin" data-channel="' +
         esc(acc.channel) + '" data-realm="' + esc(acc.realm) + '">重新登录</button>');
@@ -2429,12 +2438,52 @@
           toast(detail.message || (res.ok ? '连接正常' : '测试失败'), res.ok ? 'ok' : 'err');
         } else if (op === 'unrestrict') {
           toast('已清除本地限制标记', 'ok');
+        } else if (op === 'logout') {
+          var r = res.result || {};
+          toast(r.revoked ? '已注销：上游凭证已吊销' : '已清空本机凭证（上游未确认吊销）',
+            r.revoked ? 'ok' : '');
         }
         return reloadCore();
       }).catch(function (e) {
         toast(e.message, 'err');
         btn.disabled = false;
       });
+  }
+
+  function changePasswordUrl(realm) {
+    return realm === 'global'
+      ? 'https://www.workbuddy.ai/profile/account-settings'
+      : 'https://www.codebuddy.cn/profile/account-settings';
+  }
+
+  function openChangePassword(btn) {
+    var url = changePasswordUrl(btn.dataset.realm);
+    var name = btn.dataset.name || '该账号';
+    openModal({
+      title: '修改密码',
+      subtitle: name,
+      body: '<p class="muted" style="line-height:1.7">WorkBuddy 的密码由腾讯统一身份（OneID）管理，' +
+        '只能在官方页面修改：登录后进入「账号设置 → 账号安全 → 修改密码」，' +
+        '需本人接收短信验证码并输入原密码。</p>' +
+        '<p class="muted" style="line-height:1.7">改完密码后，该手机号在所有设备上的登录都会失效，' +
+        '本机这条账号的凭证也随之失效，记得回来点「清除本机凭证」。</p>' +
+        '<p style="margin-top:14px"><a class="btn primary" href="' + esc(url) +
+        '" target="_blank" rel="noopener noreferrer">打开官方修改密码页面</a></p>',
+      footer: '<button class="btn" type="button" data-close>关闭</button>' +
+        '<button class="btn danger" type="button" data-action="pwd-clear-credential" data-id="' +
+        esc(btn.dataset.id) + '">清除本机凭证</button>'
+    });
+  }
+
+  function clearAfterPasswordChange(btn) {
+    var id = btn.dataset.id;
+    api('/api/accounts/' + encodeURIComponent(id) + '/logout', { method: 'POST', body: {} })
+      .then(function () {
+        toast('本机凭证已清除，请用新密码重新登录该账号', 'ok');
+        $('#modalRoot').innerHTML = '';
+        return reloadCore();
+      })
+      .catch(function (e) { toast(e.message, 'err'); });
   }
 
   function deleteAccount(btn) {
@@ -2691,6 +2740,10 @@
       renderAccounts();
     } else if (type === 'acc-action') {
       accountAction(action);
+    } else if (type === 'change-password') {
+      openChangePassword(action);
+    } else if (type === 'pwd-clear-credential') {
+      clearAfterPasswordChange(action);
     } else if (type === 'delete-account') {
       deleteAccount(action);
     } else if (type === 'toggle-account') {
