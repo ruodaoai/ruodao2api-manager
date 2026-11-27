@@ -1,7 +1,7 @@
 {
   "name": "ruodao2api-desktop",
   "productName": "Ruodao2API",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
   "description": "Ruodao2API Windows desktop shell",
   "main": "main.js",
@@ -31,12 +31,12 @@
       "error.html",
       "assets/app.ico",
       "assets/app.png",
-      "backend-payload/Ruodao2API-backend.exe.gz"
+      "backend-payload/backend-payload.zip.gz"
     ],
     "extraResources": [
       {
-        "from": "../dist/Ruodao2API-backend.exe",
-        "to": "backend/Ruodao2API-backend.exe"
+        "from": "../dist/Ruodao2API-backend",
+        "to": "backend"
       }
     ],
     "win": {

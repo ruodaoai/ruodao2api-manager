@@ -13,7 +13,9 @@ const ROOT = path.resolve(__dirname, "..");
 const APP_NAME = "Ruodao2API";
 const PORT_START = Number(process.env.RUDAO_DESKTOP_PORT || 8388);
 const PORT_TRIES = 20;
-const HEALTH_TIMEOUT = 45000;
+const HEALTH_TIMEOUT = 20000;
+const BOOT_RETRIES = 3;
+const BOOT_RETRY_MS = 2000;
 const SPAWN_RETRY_LIMIT = 20;
 const SPAWN_RETRY_MS = 2000;
 
@@ -29,6 +31,8 @@ let logStream = null;
 let backendLogPath = "";
 let desktopLogPath = "";
 let trayImage = null;
+let booting = false;
+let backendLastExit = null;
 
 app.setAppUserModelId("local.ruodao2api.desktop");
 
@@ -104,6 +108,9 @@ function waitForHealth(port, timeout) {
       ping(port).then((ok) => {
         if (ok) {
           resolve(true);
+        } else if (backendSpawned && backendLastExit) {
+          // 子进程已经退出，不用傻等到超时；外层会清理后重新拉起。
+          resolve(false);
         } else if (Date.now() >= deadline) {
           resolve(false);
         } else {
@@ -170,16 +177,28 @@ function backendCandidates() {
 // 让里面的后端 exe 消失。app.asar 内带了一份压缩副本，缺文件时释放到
 // 用户数据目录，保证界面仍能正常启动。
 function restoreBackendPayload() {
+  // onedir 的后端 = exe + _internal 目录，自愈副本是 zip.gz。
   const archive = path.join(
-    app.getAppPath(), "backend-payload", BACKEND_EXE_NAME + ".gz");
+    app.getAppPath(), "backend-payload", "backend-payload.zip.gz");
   if (!fs.existsSync(archive)) {
     return "";
   }
-  const target = path.join(app.getPath("userData"), "backend", BACKEND_EXE_NAME);
+  const targetDir = path.join(app.getPath("userData"), "backend");
+  const target = path.join(targetDir, BACKEND_EXE_NAME);
+  const zipPath = path.join(app.getPath("userData"), "backend-payload.tmp.zip");
   try {
-    ensureDir(path.dirname(target));
+    ensureDir(targetDir);
     const raw = require("zlib").gunzipSync(fs.readFileSync(archive));
-    fs.writeFileSync(target, raw);
+    fs.writeFileSync(zipPath, raw);
+    const result = spawnSync("powershell", [
+      "-NoProfile", "-NonInteractive", "-Command",
+      "Expand-Archive -LiteralPath '" + zipPath + "' -DestinationPath '" +
+        targetDir + "' -Force",
+    ], { windowsHide: true, stdio: "ignore" });
+    try { fs.unlinkSync(zipPath); } catch (err) { /* ignore */ }
+    if (result.status !== 0) {
+      throw new Error("解压后端副本失败，code=" + result.status);
+    }
     log("backend payload restored: " + target + " (" + raw.length + " bytes)");
     return usableBackend(target) ? target : "";
   } catch (err) {
@@ -199,10 +218,16 @@ function resolveBackendExe() {
 }
 
 function backendCommand(port) {
+  // 后端有独立的临时目录，避免和 D:\Temp 里其他程序 / 安全软件相互占用。
+  const bootTmp = path.join(app.getPath("userData"), "boot-tmp");
+  ensureDir(bootTmp);
   const env = Object.assign({}, process.env, {
     PYTHONIOENCODING: "utf-8",
     PYTHONUTF8: "1",
     RUDAO_DATA_DIR: dataDir(),
+    TEMP: bootTmp,
+    TMP: bootTmp,
+    TMPDIR: bootTmp,
   });
   if (!IS_DEV) {
     return {
@@ -278,6 +303,7 @@ async function startBackend(port) {
   logStream = fs.createWriteStream(backendLogPath, { flags: "a" });
   logStream.write("\n===== " + new Date().toISOString() + " start " + spec.command + " =====\n");
   log("spawn backend: " + spec.command + " " + spec.args.join(" "));
+  backendLastExit = null;
   let child = null;
   try {
     child = await spawnBackendProcess(spec);
@@ -299,7 +325,8 @@ async function startBackend(port) {
   });
   child.on("exit", (code, signal) => {
     log("backend exited code=" + code + " signal=" + signal);
-    if (!isQuitting && !restarting) {
+    backendLastExit = { code: code, at: Date.now() };
+    if (!isQuitting && !restarting && !booting) {
       backendSpawned = false;
       backendChild = null;
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -429,28 +456,77 @@ function showStartupError(message, detail) {
   mainWindow.show();
 }
 
+// 上次启动失败可能留下卡死的后端进程：端口不健康，但仍占着数据库和文件。
+function clearStaleBackend() {
+  const pidPath = path.join(dataDir(), "ruodao.pid");
+  try {
+    const pid = Number(fs.readFileSync(pidPath, "utf8").trim());
+    if (!pid) {
+      return;
+    }
+    const list = spawnSync("tasklist", ["/FI", "PID eq " + pid, "/FO", "CSV", "/NH"], {
+      windowsHide: true, encoding: "utf8",
+    });
+    if (!list.stdout || list.stdout.indexOf(BACKEND_EXE_NAME) < 0) {
+      return;
+    }
+    log("clearing stale backend pid=" + pid);
+    spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      windowsHide: true, stdio: "ignore",
+    });
+    try { fs.unlinkSync(pidPath); } catch (err) { /* ignore */ }
+  } catch (err) {
+    log("clear stale backend failed: " + (err && err.message ? err.message : err));
+  }
+}
+
 async function boot() {
   ensureDir(path.dirname(backendLogPath));
+  booting = true;
+  let lastReason = "";
   try {
-    const found = await findBackend();
-    backendPort = found.port;
-    baseUrl = "http://127.0.0.1:" + backendPort;
-    if (found.reuse) {
-      backendSpawned = false;
-      backendChild = null;
-      log("reuse gateway " + baseUrl);
-    } else {
+    const initial = await findBackend();
+    if (!initial.reuse) {
+      clearStaleBackend();
+    }
+    for (let attempt = 1; attempt <= BOOT_RETRIES + 1; attempt += 1) {
+      const found = await findBackend();
+      backendPort = found.port;
+      baseUrl = "http://127.0.0.1:" + backendPort;
+      if (found.reuse) {
+        backendSpawned = false;
+        backendChild = null;
+        log("reuse gateway " + baseUrl);
+        loadDashboard();
+        return;
+      }
       await startBackend(backendPort);
       const ready = await waitForHealth(backendPort, HEALTH_TIMEOUT);
-      if (!ready) {
-        throw new Error("后台服务在 " + Math.round(HEALTH_TIMEOUT / 1000) + " 秒内没有就绪");
+      if (ready) {
+        log("backend ready on " + baseUrl);
+        loadDashboard();
+        return;
       }
-      log("backend ready on " + baseUrl);
+      lastReason = backendLastExit
+        ? ("后端进程提前退出（code=" + backendLastExit.code + "）")
+        : ("后台服务在 " + Math.round(HEALTH_TIMEOUT / 1000) + " 秒内没有就绪");
+      log("启动第 " + attempt + " 次失败：" + lastReason);
+      stopBackend();
+      if (attempt > BOOT_RETRIES) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, BOOT_RETRY_MS * attempt));
     }
-    loadDashboard();
+    throw new Error(lastReason + "；已自动重试 " + BOOT_RETRIES + " 次仍未就绪。");
   } catch (err) {
     log("startup failed: " + (err && err.stack ? err.stack : err));
-    showStartupError("无法启动 Ruodao2API", String((err && err.message) || err));
+    showStartupError("无法启动 Ruodao2API",
+      String((err && err.message) || err) +
+      "\n\n若装有 360 / 火绒等安全软件，请把以下目录加入信任区：" +
+      path.join(app.getPath("userData"), "backend") +
+      "\n详细日志：" + backendLogPath);
+  } finally {
+    booting = false;
   }
 }
 
